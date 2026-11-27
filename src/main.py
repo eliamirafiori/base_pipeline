@@ -606,7 +606,7 @@ def main(
             )
 
             # Stage 2: Retrieve top-K frames per question via CLIP and query BLIP-VQA
-            for k in [8, 12, 16, 32, 50]:
+            for k in [8, 16, 32]:
                 stats[method.name]["top-k"].append(k)
                 for q in scene_questions:
                     top_frames = select_top_k_for_question(
