@@ -22,6 +22,7 @@ from transformers import (
     GitForCausalLM,
     AutoModelForSeq2SeqLM,
     AutoTokenizer,
+    AutoModelForCausalLM,
 )
 
 # Import your swappable KFS classes (no __init__.py required)
@@ -287,6 +288,12 @@ def load_small_vlm(model_id: str = "Salesforce/blip-vqa-base") -> Dict[str, Any]
         device
     )
 
+    processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+
+    model = AutoModelForCausalLM.from_pretrained(
+        "Qwen/Qwen2.5-VL-7B-Instruct", device_map="auto", attn_implementation="sdpa"
+    )
+
     # Set to evaluation mode (disables dropout and training overhead)
     model.eval()
 
@@ -296,41 +303,6 @@ def load_small_vlm(model_id: str = "Salesforce/blip-vqa-base") -> Dict[str, Any]
         "device": device,
         "dtype": dtype,
     }
-
-
-# def load_small_vlm(
-#     vision_model_id: str = "Salesforce/blip-vqa-base",
-#     reasoner_model_id: str = "google/flan-t5-base",
-# ) -> Dict[str, Any]:
-#     """
-#     Loads a two-part multi-frame VQA pipeline (~2.1 GB total VRAM):
-#       1. BLIP-VQA (FP16): inspects each keyframe at full 384x384 resolution.
-#       2. Flan-T5-Base (FP32): reasons across the chronological [t=...s] observations.
-#          (Kept in FP32 to prevent T5 FP16 attention overflow.)
-#     """
-#     device = "cuda" if torch.cuda.is_available() else "cpu"
-#     vision_dtype = torch.float16 if device == "cuda" else torch.float32
-#
-#     blip_processor = BlipProcessor.from_pretrained(vision_model_id)
-#     blip_model = BlipForQuestionAnswering.from_pretrained(
-#         vision_model_id, torch_dtype=vision_dtype
-#     ).to(device)
-#     blip_model.eval()
-#
-#     t5_tokenizer = AutoTokenizer.from_pretrained(reasoner_model_id)
-#     t5_model = AutoModelForSeq2SeqLM.from_pretrained(
-#         reasoner_model_id, torch_dtype=torch.float32
-#     ).to(device)
-#     t5_model.eval()
-#
-#     return {
-#         "blip_model": blip_model,
-#         "blip_processor": blip_processor,
-#         "t5_model": t5_model,
-#         "t5_tokenizer": t5_tokenizer,
-#         "device": device,
-#         "vision_dtype": vision_dtype,
-#     }
 
 
 def _pack_frames_with_timestamps(
@@ -374,7 +346,6 @@ def ask_vlm(
     Passes the chronological keyframe contact sheet and VSI-Bench question
     to BLIP-VQA and returns the model's predicted answer string.
     """
-    visual_input = _pack_frames_with_timestamps(keyframes)
 
     if options:
         choices_str = " ".join(options)
@@ -388,7 +359,7 @@ def ask_vlm(
     dtype = vlm_bundle["dtype"]
 
     # Prepare image & text tensors and cast floating-point tensors to FP16 on GPU
-    inputs = processor(images=visual_input, text=prompt, return_tensors="pt")
+    inputs = processor(images=keyframes, text=prompt, return_tensors="pt")
     inputs = {
         key: (
             val.to(device, dtype=dtype) if val.is_floating_point() else val.to(device)
@@ -398,74 +369,6 @@ def ask_vlm(
 
     output_ids = model.generate(**inputs, max_new_tokens=12)
     return processor.decode(output_ids[0], skip_special_tokens=True).strip()
-
-
-# @torch.no_grad()
-# def ask_vlm(
-#     vlm_bundle: Dict[str, Any],
-#     keyframes: List[Dict[str, Any]],
-#     question: str,
-#     options: Optional[List[str]] = None,
-# ) -> str:
-#     """
-#     1. Queries BLIP-VQA on every retrieved keyframe at full 384x384 resolution.
-#     2. Builds a chronological [t=...s] scene log from all keyframes.
-#     3. Uses Flan-T5-Base to synthesize the timeline and answer the question.
-#     """
-#     if not keyframes:
-#         return ""
-#
-#     device = vlm_bundle["device"]
-#     vision_dtype = vlm_bundle["vision_dtype"]
-#     blip_processor = vlm_bundle["blip_processor"]
-#     blip_model = vlm_bundle["blip_model"]
-#     t5_tokenizer = vlm_bundle["t5_tokenizer"]
-#     t5_model = vlm_bundle["t5_model"]
-#
-#     # Step 1: Batched full-resolution visual probing across all K retrieved keyframes
-#     frames = [item["frame"] for item in keyframes]
-#     visual_probe = f"Question: {question} Describe what is visible in this view:"
-#     vision_inputs = blip_processor(
-#         images=frames,
-#         text=[visual_probe] * len(frames),
-#         return_tensors="pt",
-#         padding=True,
-#     )
-#     vision_inputs = {
-#         k: (v.to(device, dtype=vision_dtype) if v.is_floating_point() else v.to(device))
-#         for k, v in vision_inputs.items()
-#     }
-#
-#     obs_ids = blip_model.generate(**vision_inputs, max_new_tokens=20)
-#     observations = blip_processor.batch_decode(obs_ids, skip_special_tokens=True)
-#
-#     # Step 2: Assemble chronological timeline of observations
-#     timeline = "\n".join(
-#         f"- At t={item['timestamp']}s: {obs.strip()}"
-#         for item, obs in zip(keyframes, observations)
-#     )
-#
-#     # Step 3: Cross-frame reasoning with Flan-T5-Base
-#     if options:
-#         choices_block = "\n".join(options)
-#         reasoner_prompt = (
-#             f"Video walkthrough observations in chronological order:\n{timeline}\n\n"
-#             f"Question: {question}\n"
-#             f"Options:\n{choices_block}\n"
-#             f"Answer with only the option letter (A, B, C, or D):"
-#         )
-#     else:
-#         reasoner_prompt = (
-#             f"Video walkthrough observations in chronological order:\n{timeline}\n\n"
-#             f"Question: {question}\n"
-#             f"Answer with a single number:"
-#         )
-#
-#     t5_inputs = t5_tokenizer(
-#         reasoner_prompt, return_tensors="pt", truncation=True, max_length=512
-#     ).to(device)
-#     answer_ids = t5_model.generate(**t5_inputs, max_new_tokens=10)
-#     return t5_tokenizer.decode(answer_ids[0], skip_special_tokens=True).strip()
 
 
 # =====================================================================
