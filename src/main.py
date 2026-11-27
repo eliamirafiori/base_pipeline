@@ -666,6 +666,7 @@ def main(
             "selected_frames": [],
             "compression_ratio": [],
             "avg_sharpness": [],
+            "top-K": [],
             "latency_ms": [],
         }
     )
@@ -702,29 +703,32 @@ def main(
             )
 
             # Stage 2: Retrieve top-K frames per question via CLIP and query BLIP-VQA
-            for q in scene_questions:
-                top_frames = select_top_k_for_question(
-                    clip_bundle=clip_bundle,
-                    sampled_video=sampled_video,
-                    image_embeds=image_embeds,
-                    question=q["question"],
-                    top_k=vlm_top_k,
-                )
-                vlm_answer = ask_vlm(
-                    vlm_bundle=vlm_bundle,
-                    keyframes=top_frames,
-                    question=q["question"],
-                    options=q["options"],
-                )
-                acc = evaluate_accuracy(
-                    prediction=vlm_answer,
-                    ground_truth=q["ground_truth"],
-                    options=q["options"],
-                )
-                stats[method.name]["acc"].append(acc)
+            for k in [8, 12, 16, 32, 50]:
+                stats[method.name]["top-k"].append(k)
+                for q in scene_questions:
+                    top_frames = select_top_k_for_question(
+                        clip_bundle=clip_bundle,
+                        sampled_video=sampled_video,
+                        image_embeds=image_embeds,
+                        question=q["question"],
+                        top_k=k,
+                    )
+                    vlm_answer = ask_vlm(
+                        vlm_bundle=vlm_bundle,
+                        keyframes=top_frames,
+                        question=q["question"],
+                        options=q["options"],
+                    )
+                    acc = evaluate_accuracy(
+                        prediction=vlm_answer,
+                        ground_truth=q["ground_truth"],
+                        options=q["options"],
+                    )
+                    stats[method.name]["acc"].append(acc)
 
             # Free per-video CLIP embedding tensor before moving to the next KFS method
             del image_embeds
+
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
