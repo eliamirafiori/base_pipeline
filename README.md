@@ -4,7 +4,7 @@ In this work I'm trying to implement the basic pipeline in order to see how diff
 
 conda activate base_pipeline
 
-python src/main.py
+uv run src/main.py
 
 ## ENVIRONMENT
 
@@ -31,31 +31,28 @@ Method: Optical Flow (Sparse LK)         | Avg Frames: 533.3 | Overall Accuracy:
 Method: Optical Flow (Dense Farneback)   | Avg Frames: 151.0 | Overall Accuracy: 15.17%
 Method: Stacked Cascade + EgoMotion      | Avg Frames: 47.6 | Overall Accuracy: 17.24%
 
-
 ### VSI-BENCH (DEBIASED) TWO-STAGE SUMMARY — 10 VIDEOS (CLIP Top-6 -> BLIP-VQA)
 
-KFS Method                       | Avg KFs | Keep % | Sharpness | ms/frame |  VLM Acc
-------------------------------------------------------------------------------------------------------------
-Uniform Baseline (step=30)       |   160.5 |   3.3% |     172.0 |     0.57 |   18.34%
-Fourier (Freq Domain)            |    37.9 |   0.9% |     163.8 |     3.96 |   15.43%
-Pixel/Intensity (Smoothed SAD)   |   388.9 |   9.0% |     160.9 |     1.02 |   15.94%
-Spatial HSV Histogram            |   540.8 |  12.5% |     133.7 |     1.70 |   16.11%
-Local Descriptors (ORB)          |   736.0 |  16.5% |     141.8 |     5.61 |   15.71%
-Optical Flow (Sparse LK)         |   573.8 |  12.8% |     137.9 |     2.38 |   16.17%
-Optical Flow (Dense Farneback)   |   326.7 |   7.3% |     148.6 |     4.21 |   14.29%
-Stacked Cascade + EgoMotion      |   313.5 |   7.0% |     153.7 |     4.86 |   15.09%
+| KFS Method                     | Avg KFs | Keep % | Sharpness | ms/frame | VLM Acc |
+| ------------------------------ | ------- | ------ | --------- | -------- | ------- |
+| Uniform Baseline (step=30)     | 160.5   | 3.3%   | 172.0     | 0.57     | 18.34%  |
+| Fourier (Freq Domain)          | 37.9    | 0.9%   | 163.8     | 3.96     | 15.43%  |
+| Pixel/Intensity (Smoothed SAD) | 388.9   | 9.0%   | 160.9     | 1.02     | 15.94%  |
+| Spatial HSV Histogram          | 540.8   | 12.5%  | 133.7     | 1.70     | 16.11%  |
+| Local Descriptors (ORB)        | 736.0   | 16.5%  | 141.8     | 5.61     | 15.71%  |
+| Optical Flow (Sparse LK)       | 573.8   | 12.8%  | 137.9     | 2.38     | 16.17%  |
+| Optical Flow (Dense Farneback) | 326.7   | 7.3%   | 148.6     | 4.21     | 14.29%  |
+| Stacked Cascade + EgoMotion    | 313.5   | 7.0%   | 153.7     | 4.86     | 15.09%  |
 
+### VSI-BENCH (DEBIASED) TWO-STAGE SUMMARY — 5 VIDEOS (CLIP Top-[8, 16, 32] -> SmolVLM2-2.2B)
 
-=================================================================================================================
-VSI-BENCH (DEBIASED) TWO-STAGE SUMMARY — 5 VIDEOS (CLIP Top-[8, 16, 32] -> SmolVLM2-2.2B)
-=================================================================================================================
-KFS Method                       | Avg KFs | Keep % | Sharpness | ms/frame |  Top-8 Acc | Top-16 Acc | Top-32 Acc
------------------------------------------------------------------------------------------------------------------
-Uniform Baseline (step=30)       |   134.2 |   3.3% |     216.4 |     0.44 |     20.81% |     23.37% |     20.58%
-Fourier (Freq Domain)            |    34.8 |   1.0% |     192.7 |     3.06 |     17.09% |     18.95% |     16.40%
-Pixel/Intensity (Smoothed SAD)   |   409.6 |  11.3% |     199.2 |     1.30 |     21.98% |     25.58% |     22.67%
-Spatial HSV Histogram            |   480.0 |  14.0% |     170.8 |     1.85 |     22.91% |     22.44% |     19.88%
-Local Descriptors (ORB)          |   632.6 |  17.7% |     188.0 |     4.84 |     23.26% |     23.14% |     25.00%
-Optical Flow (Sparse LK)         |   481.6 |  13.8% |     177.1 |     3.25 |     20.81% |     22.21% |     21.74%
-Optical Flow (Dense Farneback)   |   299.8 |   8.2% |     185.0 |     4.26 |     21.05% |     23.26% |     23.95%
-Stacked Cascade + EgoMotion      |    90.2 |   2.4% |     205.6 |     1.97 |     22.56% |     21.98% |     17.91%
+| KFS Method                     | Avg KFs | Keep % | Sharpness | ms/frame | Top-8 Acc | Top-16 Acc | Top-32 Acc |
+| ------------------------------ | ------- | ------ | --------- | -------- | --------- | ---------- | ---------- |
+| Uniform Baseline (step=30)     | 134.2   | 3.3%   | 216.4     | 0.44     | 20.81%    | 23.37%     | 20.58%     |
+| Fourier (Freq Domain)          | 34.8    | 1.0%   | 192.7     | 3.06     | 17.09%    | 18.95%     | 16.40%     |
+| Pixel/Intensity (Smoothed SAD) | 409.6   | 11.3%  | 199.2     | 1.30     | 21.98%    | 25.58%     | 22.67%     |
+| Spatial HSV Histogram          | 480.0   | 14.0%  | 170.8     | 1.85     | 22.91%    | 22.44%     | 19.88%     |
+| Local Descriptors (ORB)        | 632.6   | 17.7%  | 188.0     | 4.84     | 23.26%    | 23.14%     | 25.00%     |
+| Optical Flow (Sparse LK)       | 481.6   | 13.8%  | 177.1     | 3.25     | 20.81%    | 22.21%     | 21.74%     |
+| Optical Flow (Dense Farneback) | 299.8   | 8.2%   | 185.0     | 4.26     | 21.05%    | 23.26%     | 23.95%     |
+| Stacked Cascade + EgoMotion    | 90.2    | 2.4%   | 205.6     | 1.97     | 22.56%    | 21.98%     | 17.91%     |
