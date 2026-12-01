@@ -187,7 +187,7 @@ def load_clip_filter(model_id: str = "openai/clip-vit-base-patch32") -> Dict[str
     dtype = torch.float16 if device == "cuda" else torch.float32
 
     processor = CLIPProcessor.from_pretrained(model_id)
-    model = CLIPModel.from_pretrained(model_id, torch_dtype=dtype).to(device)
+    model = CLIPModel.from_pretrained(model_id, dtype=dtype).to(device)
     model.eval()
 
     return {
@@ -288,7 +288,7 @@ def load_small_vlm(
     # Eager attention + FP16 ensures compatibility with Maxwell GPUs (GTX 980 Ti)
     model = AutoModelForImageTextToText.from_pretrained(
         model_id,
-        torch_dtype=dtype,
+        dtype=dtype,
         attn_implementation="eager",
     ).to(device)
 

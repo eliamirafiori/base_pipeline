@@ -269,7 +269,7 @@ def load_clip_filter(model_id: str = "openai/clip-vit-base-patch32") -> Dict[str
     dtype = torch.float16 if device == "cuda" else torch.float32
 
     processor = CLIPProcessor.from_pretrained(model_id)
-    model = CLIPModel.from_pretrained(model_id, torch_dtype=dtype).to(device)
+    model = CLIPModel.from_pretrained(model_id, dtype=dtype).to(device)
     model.eval()
 
     return {
@@ -572,7 +572,7 @@ def load_vlm(
     if backend == "blip2_qformer":
         processor = Blip2Processor.from_pretrained(model_id)
         model = Blip2ForConditionalGeneration.from_pretrained(
-            model_id, torch_dtype=dtype
+            model_id, dtype=dtype
         ).to(device)
     else:
         proc_kwargs: Dict[str, Any] = dict(cfg.get("processor_kwargs", {}))
@@ -591,14 +591,14 @@ def load_vlm(
         try:
             model = AutoModelForImageTextToText.from_pretrained(
                 model_id,
-                torch_dtype=dtype,
+                dtype=dtype,
                 attn_implementation=attn_impl,
             ).to(device)
         except (ValueError, ImportError):
             # Fallback if a specific VLM architecture does not support SDPA
             model = AutoModelForImageTextToText.from_pretrained(
                 model_id,
-                torch_dtype=dtype,
+                dtype=dtype,
                 attn_implementation="eager",
             ).to(device)
 
