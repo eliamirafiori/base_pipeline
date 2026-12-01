@@ -586,6 +586,8 @@ def main(
             stats[method.name]["avg_sharpness"].append(kfs_metrics["avg_sharpness"])
             stats[method.name]["latency_ms"].append(kfs_metrics["latency_ms_per_frame"])
 
+            continue
+
             # Pre-encode keyframes and rank top-`max_top_k` frames for all scene questions at once
             image_embeds = encode_keyframes_clip(
                 clip_bundle=clip_bundle,
