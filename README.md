@@ -10,6 +10,39 @@ uv run src/test_kfs.py
 
 uv run src/test_vlm_kfs.py
 
+### SKS + QCCR
+
+export CACHE_ROOT="${SLURM_TMPDIR:-/tmp/$USER}"
+mkdir -p "$CACHE_ROOT/hf_cache" "$CACHE_ROOT/vsi_videos" "$CACHE_ROOT/uv_cache"
+export HF_HOME="$CACHE_ROOT/hf_cache"
+export UV_CACHE_DIR="$CACHE_ROOT/uv_cache"
+export VSI_CACHE_DIR="$CACHE_ROOT/vsi_videos"
+
+#### Generate SKS Teacher Pseudo-Labels (build-labels)
+
+uv run python sks_qccr.py build-labels \
+  --config debiased \
+  --teacher-model qwen2.5-vl-7b \
+  --max-scenes 40 \
+  --video-cache-dir "$CACHE_ROOT/vsi_videos" \
+  --output-dir ./sks_data
+
+#### Train the SKS + QCCR Gaussian Selector (train)
+
+uv run python sks_qccr.py train \
+  --data-dir ./sks_data \
+  --save-path ./sks_qccr.pt \
+  --epochs 25 \
+  --num-gaussians 16
+
+#### Inspect Explainable Temporal Evidence Windows (explain)
+
+uv run python sks_qccr.py explain \
+  --data-dir ./sks_data \
+  --ckpt ./sks_qccr.pt \
+  --top-k 8 \
+  --num-examples 5
+
 ## ENVIRONMENT
 
 I'm using Python 3.10, with a Virtual Environment.

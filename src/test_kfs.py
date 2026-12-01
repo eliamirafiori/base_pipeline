@@ -541,9 +541,11 @@ def main(
         f"{len(selected_scenes)} videos."
     )
 
+    VLM_MODEL = "Qwen/Qwen2.5-VL-7B-Instruct"
+
     # 2. Load CLIP retriever (~350 MB VRAM) and SmolVLM2-2.2B (~4.4 GB VRAM) once on GPU
     clip_bundle = load_clip_filter("openai/clip-vit-base-patch32")
-    vlm_bundle = load_small_vlm("Qwen/Qwen2.5-VL-7B-Instruct")
+    vlm_bundle = load_small_vlm(VLM_MODEL)
 
     # 3. Define the swappable KFS methods to benchmark (including Uniform baseline)
     kfs_methods = [
@@ -653,7 +655,7 @@ def main(
     print("\n" + "=" * table_width)
     print(
         f"VSI-BENCH ({config.upper()}) TWO-STAGE SUMMARY — "
-        f"{len(selected_scenes)} VIDEOS (CLIP Top-{top_k_list} -> SmolVLM2-2.2B)"
+        f"{len(selected_scenes)} VIDEOS (CLIP Top-{top_k_list} -> {VLM_MODEL})"
     )
     print("=" * table_width)
     print(header)
