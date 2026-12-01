@@ -292,10 +292,12 @@ def load_small_vlm(
         attn_implementation="eager",
     ).to(device)
 
-    # processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
-    # model = AutoModelForCausalLM.from_pretrained(
-    #     "Qwen/Qwen2.5-VL-7B-Instruct", device_map="auto", attn_implementation="sdpa"
-    # )
+    processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+    model = AutoModelForCausalLM.from_pretrained(
+        "Qwen/Qwen2.5-VL-7B-Instruct",
+        device_map="auto",
+        attn_implementation="sdpa",
+    )
 
     model.eval()
 
