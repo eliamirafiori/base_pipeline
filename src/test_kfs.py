@@ -549,21 +549,21 @@ def main(
 
     # 3. Define the swappable KFS methods to benchmark (including Uniform baseline)
     kfs_methods = [
-        # UniformSamplingMethod(step=30),
-        # FourierMethod(threshold=0.55, blur_thresh=15.0),
-        # PixelIntensityMethod(threshold=70.0),
-        # ColorHistogramMethod(threshold=0.70, grid_size=(2, 2)),
+        UniformSamplingMethod(step=30),
+        FourierMethod(threshold=0.55, blur_thresh=15.0),
+        PixelIntensityMethod(threshold=70.0),
+        ColorHistogramMethod(threshold=0.70, grid_size=(2, 2)),
         LocalDescriptorMethod(threshold=0.96, n_features=250),
         LucasKanadeOpticalFlowMethod(
             threshold=120.0, max_corners=150, min_survival_ratio=0.50
         ),
         FarnebackOpticalFlowMethod(threshold=65.0, grid_size=(160, 120)),
-        # EgoMotionAndCascadeKFS(
-        #     flow_trigger_thresh=45,
-        #     static_sad_thresh=20,
-        #     blur_thresh=15.0,
-        #     orb_thresh=0.90,
-        # ),
+        EgoMotionAndCascadeKFS(
+            flow_trigger_thresh=45,
+            static_sad_thresh=20,
+            blur_thresh=15.0,
+            orb_thresh=0.90,
+        ),
         # QuaternionFourierFusionMethod(threshold=0.52, blur_thresh=15.0, adaptive=True),
     ]
 
@@ -688,7 +688,7 @@ def main(
 if __name__ == "__main__":
     main(
         config="debiased",
-        max_videos=5,
+        max_videos=None,
         max_kfs_frames=None,
         top_k_values=(8, 16, 32),
     )
