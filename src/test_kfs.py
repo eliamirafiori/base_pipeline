@@ -553,9 +553,9 @@ def main(
         FourierMethod(threshold=0.55, blur_thresh=15.0),
         PixelIntensityMethod(threshold=70.0),
         ColorHistogramMethod(threshold=0.70, grid_size=(2, 2)),
-        LocalDescriptorMethod(threshold=0.90, n_features=500),
+        LocalDescriptorMethod(threshold=0.96, n_features=250),
         LucasKanadeOpticalFlowMethod(
-            threshold=65.0, max_corners=250, min_survival_ratio=0.85
+            threshold=120.0, max_corners=150, min_survival_ratio=0.50
         ),
         FarnebackOpticalFlowMethod(threshold=65.0, grid_size=(160, 120)),
         EgoMotionAndCascadeKFS(

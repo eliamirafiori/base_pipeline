@@ -4,13 +4,15 @@ In this work I'm trying to implement the basic pipeline in order to see how diff
 
 conda activate base_pipeline
 
+## RUN
+
 uv run src/main.py
 
 uv run src/test_kfs.py
 
 uv run src/test_vlm_kfs.py
 
-### SKS + QCCR
+### CACHE
 
 export CACHE_ROOT="${SLURM_TMPDIR:-/tmp/$USER}"
 mkdir -p "$CACHE_ROOT/hf_cache" "$CACHE_ROOT/vsi_videos" "$CACHE_ROOT/uv_cache"
@@ -18,30 +20,15 @@ export HF_HOME="$CACHE_ROOT/hf_cache"
 export UV_CACHE_DIR="$CACHE_ROOT/uv_cache"
 export VSI_CACHE_DIR="$CACHE_ROOT/vsi_videos"
 
-#### Generate SKS Teacher Pseudo-Labels (build-labels)
+#### TEST VLM KFS
 
-uv run python sks_qccr.py build-labels \
+uv run python test_vlm_kfs.py \
   --config debiased \
-  --teacher-model qwen2.5-vl-7b \
-  --max-scenes 40 \
-  --video-cache-dir "$CACHE_ROOT/vsi_videos" \
-  --output-dir ./sks_data
+  --vlm-model qwen2.5-vl-7b \
+  --stage2-selector clip_topk \
+  --max-videos 5 \
+  --top-k 8 16 32
 
-#### Train the SKS + QCCR Gaussian Selector (train)
-
-uv run python sks_qccr.py train \
-  --data-dir ./sks_data \
-  --save-path ./sks_qccr.pt \
-  --epochs 25 \
-  --num-gaussians 16
-
-#### Inspect Explainable Temporal Evidence Windows (explain)
-
-uv run python sks_qccr.py explain \
-  --data-dir ./sks_data \
-  --ckpt ./sks_qccr.pt \
-  --top-k 8 \
-  --num-examples 5
 
 ## ENVIRONMENT
 
