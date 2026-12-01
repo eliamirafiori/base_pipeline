@@ -18,7 +18,7 @@ from transformers import (
     AutoProcessor,
     CLIPModel,
     CLIPProcessor,
-    AutoModelForMultimodalLM
+    AutoModelForMultimodalLM,
 )
 
 # Import your swappable KFS classes (no __init__.py required)
@@ -283,24 +283,39 @@ def load_small_vlm(
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
 
-    # Disable multi-crop image splitting so 32 frames stay well within 6 GB VRAM
-    processor = AutoProcessor.from_pretrained(model_id, do_image_splitting=False)
+    match model_id:
+        case "HuggingFaceTB/SmolVLM2-2.2B-Instruct":
+            # Disable multi-crop image splitting so 32 frames stay well within 6 GB VRAM
+            processor = AutoProcessor.from_pretrained(
+                model_id, do_image_splitting=False
+            )
 
-    # Eager attention + FP16 ensures compatibility with Maxwell GPUs (GTX 980 Ti)
-    model = AutoModelForImageTextToText.from_pretrained(
-        model_id,
-        dtype=dtype,
-        attn_implementation="eager",
-    ).to(device)
+            # Eager attention + FP16 ensures compatibility with Maxwell GPUs (GTX 980 Ti)
+            model = AutoModelForImageTextToText.from_pretrained(
+                model_id,
+                dtype=dtype,
+                attn_implementation="eager",
+            ).to(device)
 
-    processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
-    model = AutoModelForMultimodalLM.from_pretrained(
-        "Qwen/Qwen2.5-VL-7B-Instruct",
-        device_map="auto",
-        attn_implementation="sdpa",
-    )
+        case "Qwen/Qwen2.5-VL-7B-Instruct":
+            processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+            model = AutoModelForMultimodalLM.from_pretrained(
+                "Qwen/Qwen2.5-VL-7B-Instruct",
+                device_map="auto",
+                attn_implementation="sdpa",
+            )
 
-    model.eval()
+            model.eval()
+
+        case _:
+            processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+            model = AutoModelForMultimodalLM.from_pretrained(
+                "Qwen/Qwen2.5-VL-7B-Instruct",
+                device_map="auto",
+                attn_implementation="sdpa",
+            )
+
+            model.eval()
 
     return {
         "model": model,
@@ -528,7 +543,7 @@ def main(
 
     # 2. Load CLIP retriever (~350 MB VRAM) and SmolVLM2-2.2B (~4.4 GB VRAM) once on GPU
     clip_bundle = load_clip_filter("openai/clip-vit-base-patch32")
-    vlm_bundle = load_small_vlm("HuggingFaceTB/SmolVLM2-2.2B-Instruct")
+    vlm_bundle = load_small_vlm("Qwen/Qwen2.5-VL-7B-Instruct")
 
     # 3. Define the swappable KFS methods to benchmark (including Uniform baseline)
     kfs_methods = [

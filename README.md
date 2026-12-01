@@ -60,3 +60,16 @@ Method: Stacked Cascade + EgoMotion      | Avg Frames: 47.6 | Overall Accuracy: 
 | Optical Flow (Sparse LK)       | 481.6   | 13.8%  | 177.1     | 3.25     | 20.81%    | 22.21%     | 21.74%     |
 | Optical Flow (Dense Farneback) | 299.8   | 8.2%   | 185.0     | 4.26     | 21.05%    | 23.26%     | 23.95%     |
 | Stacked Cascade + EgoMotion    | 90.2    | 2.4%   | 205.6     | 1.97     | 22.56%    | 21.98%     | 17.91%     |
+
+### VSI-BENCH (DEBIASED) TWO-STAGE SUMMARY — 5 VIDEOS (CLIP Top-[8, 16, 32] -> Qwen2.5-VL-7B-Instruct)
+
+| KFS Method                     | Avg KFs | Keep % | Sharpness | ms/frame | Top-8 Acc | Top-16 Acc | Top-32 Acc |
+| ------------------------------ | ------- | ------ | --------- | -------- | --------- | ---------- | ---------- |
+| Uniform Baseline (step=30)     | 134.2   | 3.3%   | 216.4     | 0.44     | 32.79%    | 27.44%     | 32.09%     |
+| Fourier (Freq Domain)          | 108.2   | 3.2%   | 173.0     | 3.39     | 37.91%    | 30.58%     | 31.40%     |
+| Pixel/Intensity (Smoothed SAD) | 95.6    | 2.7%   | 194.0     | 0.99     | 31.28%    | 27.91%     | 27.79%     |
+| Spatial HSV Histogram          | 85.2    | 2.6%   | 161.4     | 1.20     | 32.44%    | 25.47%     | 28.72%     |
+| Local Descriptors (ORB)        | 259.8   | 7.5%   | 178.6     | 4.92     | 33.49%    | 30.93%     | 31.63%     |
+| Optical Flow (Sparse LK)       | 825.4   | 23.6%  | 170.5     | 3.14     | 30.35%    | 33.37%     | 34.77%     |
+| Optical Flow (Dense Farneback) | 92.2    | 2.5%   | 187.9     | 4.13     | 34.77%    | 30.70%     | 31.28%     |
+| Stacked Cascade + EgoMotion    | 90.2    | 2.4%   | 205.6     | 1.89     | 32.09%    | 33.72%     | 34.30%     |
