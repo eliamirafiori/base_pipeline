@@ -12,6 +12,10 @@ uv run src/test_kfs.py
 
 uv run src/test_vlm_kfs.py
 
+## TODOs
+
+- [] FIX: Pass in `size={'longest_edge': xxx, 'shortest_edge': xxx} to override the target size.`
+
 ### CACHE
 
 export CACHE_ROOT="${SLURM_TMPDIR:-/tmp/$USER}"
