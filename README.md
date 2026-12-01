@@ -73,3 +73,10 @@ Method: Stacked Cascade + EgoMotion      | Avg Frames: 47.6 | Overall Accuracy: 
 | Optical Flow (Sparse LK)       | 825.4   | 23.6%  | 170.5     | 3.14     | 30.35%    | 33.37%     | 34.77%     |
 | Optical Flow (Dense Farneback) | 92.2    | 2.5%   | 187.9     | 4.13     | 34.77%    | 30.70%     | 31.28%     |
 | Stacked Cascade + EgoMotion    | 90.2    | 2.4%   | 205.6     | 1.89     | 32.09%    | 33.72%     | 34.30%     |
+
+### VSI-BENCH (DEBIASED) TWO-STAGE SUMMARY — 5 VIDEOS | Stage2=aks -> VLM=qwen2.5-vl-7b
+
+| KFS Method                  | Avg KFs | Keep % | Sharpness | ms/frame | Top-8 Acc | Top-16 Acc | Top-32 Acc |
+| --------------------------- | ------- | ------ | --------- | -------- | --------- | ---------- | ---------- |
+| Uniform Baseline (step=30)  | 134.2   | 3.3%   | 216.4     | 0.41     | 32.67%    | 31.28%     | 34.19%     |
+| Stacked Cascade + EgoMotion | 90.2    | 2.4%   | 205.6     | 1.72     | 21.16%    | 28.60%     | 32.09%     |
