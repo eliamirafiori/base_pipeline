@@ -989,7 +989,7 @@ def main(
     # 4. Stream through VSI-Bench videos and evaluate each KFS method
     for vid_idx, (scene_name, video_path) in enumerate(
         iter_vsi_videos(
-            target_scenes=selected_scenes, cache_dir=cache_root, cleanup=True
+            target_scenes=selected_scenes, cache_dir=cache_root, cleanup=False
         ),
         start=1,
     ):

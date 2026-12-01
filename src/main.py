@@ -560,7 +560,7 @@ def main(
 
     for vid_idx, (scene_name, video_path) in enumerate(
         iter_vsi_videos(
-            target_scenes=selected_scenes, cache_dir=video_cache_dir, cleanup=True
+            target_scenes=selected_scenes, cache_dir=video_cache_dir, cleanup=False
         ),
         start=1,
     ):
