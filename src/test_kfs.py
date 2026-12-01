@@ -283,6 +283,12 @@ def load_small_vlm(
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
 
+    # Use "eager" on older GPUs (e.g., Maxwell GTX 980 Ti) and "sdpa" on Ampere+ (A100/L4/3090)
+    is_ampere_plus = (
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+    )
+    qwen_attn = "sdpa" if is_ampere_plus else "eager"
+
     match model_id:
         case "HuggingFaceTB/SmolVLM2-2.2B-Instruct":
             # Disable multi-crop image splitting so 32 frames stay well within 6 GB VRAM
@@ -297,26 +303,27 @@ def load_small_vlm(
                 attn_implementation="eager",
             ).to(device)
 
-        case "Qwen/Qwen2.5-VL-7B-Instruct":
-            processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+        case (
+            "Qwen/Qwen3-VL-4B-Instruct"
+            | "Qwen/Qwen3-VL-2B-Instruct"
+            | "rayruiyang/VST-3B-SFT"
+            | "Qwen/Qwen2.5-VL-7B-Instruct"
+            | _
+        ):
+            # Cap per-frame resolution so 32 frames fit comfortably in VRAM and run fast
+            processor = AutoProcessor.from_pretrained(
+                model_id,
+                min_pixels=256 * 28 * 28,
+                max_pixels=384 * 28 * 28,
+            )
             model = AutoModelForMultimodalLM.from_pretrained(
-                "Qwen/Qwen2.5-VL-7B-Instruct",
+                model_id,
+                dtype=dtype,
                 device_map="auto",
-                attn_implementation="sdpa",
+                attn_implementation=qwen_attn,
             )
 
-            model.eval()
-
-        case _:
-            processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
-            model = AutoModelForMultimodalLM.from_pretrained(
-                "Qwen/Qwen2.5-VL-7B-Instruct",
-                device_map="auto",
-                attn_implementation="sdpa",
-            )
-
-            model.eval()
-
+    model.eval()
     return {
         "model": model,
         "processor": processor,
@@ -541,7 +548,7 @@ def main(
         f"{len(selected_scenes)} videos."
     )
 
-    VLM_MODEL = "Qwen/Qwen2.5-VL-7B-Instruct"
+    VLM_MODEL = "Qwen/Qwen3-VL-4B-Instruct"
 
     # 2. Load CLIP retriever (~350 MB VRAM) and SmolVLM2-2.2B (~4.4 GB VRAM) once on GPU
     clip_bundle = load_clip_filter("openai/clip-vit-base-patch32")
