@@ -18,6 +18,7 @@ from transformers import (
     AutoProcessor,
     CLIPModel,
     CLIPProcessor,
+    AutoModelForMultimodalLM
 )
 
 # Import your swappable KFS classes (no __init__.py required)
@@ -292,9 +293,9 @@ def load_small_vlm(
         attn_implementation="eager",
     ).to(device)
 
-    processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
-    model = AutoModelForCausalLM.from_pretrained(
-        "Qwen/Qwen2.5-VL-7B-Instruct",
+    processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-235B-A22B-Instruct")
+    model = AutoModelForMultimodalLM.from_pretrained(
+        "Qwen/Qwen3-VL-235B-A22B-Instruct",
         device_map="auto",
         attn_implementation="sdpa",
     )
