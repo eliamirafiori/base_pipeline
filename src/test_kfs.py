@@ -293,9 +293,9 @@ def load_small_vlm(
         attn_implementation="eager",
     ).to(device)
 
-    processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-235B-A22B-Instruct")
+    processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
     model = AutoModelForMultimodalLM.from_pretrained(
-        "Qwen/Qwen3-VL-235B-A22B-Instruct",
+        "Qwen/Qwen2.5-VL-7B-Instruct",
         device_map="auto",
         attn_implementation="sdpa",
     )

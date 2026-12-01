@@ -6,6 +6,10 @@ conda activate base_pipeline
 
 uv run src/main.py
 
+uv run src/test_kfs.py
+
+uv run src/test_vlm_kfs.py
+
 ## ENVIRONMENT
 
 I'm using Python 3.10, with a Virtual Environment.
