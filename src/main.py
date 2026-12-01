@@ -1,28 +1,23 @@
 from collections import defaultdict
-import math
 from pathlib import Path
 import re
 import shutil
 import time
-from typing import Any, Dict, Generator, List, Optional, Set, Tuple
+from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
 import zipfile
 
 import cv2
 from datasets import load_dataset
 from huggingface_hub import hf_hub_download
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 import torch
 from transformers import (
-    BlipForQuestionAnswering,
-    BlipProcessor,
+    AutoModelForCausalLM,  # Kept for commented Qwen2.5-VL reference
+    AutoModelForImageTextToText,
+    AutoProcessor,
     CLIPModel,
     CLIPProcessor,
-    AutoProcessor,
-    GitForCausalLM,
-    AutoModelForSeq2SeqLM,
-    AutoTokenizer,
-    AutoModelForCausalLM,
 )
 
 # Import your swappable KFS classes (no __init__.py required)
@@ -70,7 +65,6 @@ def load_vsi_bench(
         repo_id=repo_id, repo_type="dataset", filename=filename
     )
 
-    # Load via 'parquet' or 'json' builder so datasets==3.1.0 infers the schema cleanly
     builder = "parquet" if filename.endswith(".parquet") else "json"
     dataset = load_dataset(builder, data_files={split: local_file}, split=split)
 
@@ -114,7 +108,6 @@ def perform_kfs(
     if not cap.isOpened():
         raise FileNotFoundError(f"Cannot open video file: {video_path}")
 
-    # Fall back to 30 FPS if the container lacks FPS metadata
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
 
     sampled_video: List[Dict[str, Any]] = []
@@ -126,26 +119,20 @@ def perform_kfs(
     while True:
         ret, frame_bgr = cap.read()
         if not ret:
-            break  # End of video reached
+            break
 
         if frame_idx == 0:
-            # Frame 0 always initializes the reference state and becomes the first keyframe
             kfs_method.set_reference(frame_bgr)
             is_keyframe = True
         else:
-            # Score current frame against the active reference keyframe
             _, is_keyframe, current_features = kfs_method.evaluate_frame(frame_bgr)
-
-            # Promote current frame to be the new reference whenever a keyframe triggers
             if is_keyframe:
                 kfs_method.set_reference(frame_bgr, current_features)
 
         if is_keyframe:
-            # Measure Laplacian variance as a VLM-free sharpness indicator
             gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
             sharpness_scores.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
 
-            # Downscale early to save RAM, convert BGR -> RGB, and attach timestamp
             resized_bgr = cv2.resize(
                 frame_bgr, frame_size, interpolation=cv2.INTER_AREA
             )
@@ -162,7 +149,6 @@ def perform_kfs(
     elapsed_sec = time.perf_counter() - t_start
     cap.release()
 
-    # Optional hard cap: evenly subsample while strictly preserving chronological order
     if max_frames is not None and len(sampled_video) > max_frames:
         even_indices = np.linspace(0, len(sampled_video) - 1, max_frames, dtype=int)
         sampled_video = [sampled_video[i] for i in even_indices]
@@ -182,12 +168,20 @@ def perform_kfs(
 
 
 # =====================================================================
-# 3. TWO-STAGE MODELS: CLIP QUESTION FILTER + SMALL VLM (BLIP-VQA)
+# 3. TWO-STAGE MODELS: CLIP QUESTION FILTER + MULTI-IMAGE VLM (SMOLVLM2)
 # =====================================================================
+def _unwrap_clip_features(output: Any) -> torch.Tensor:
+    """
+    Handles transformers >= 5.0 where `get_image_features` / `get_text_features`
+    return `BaseModelOutputWithPooling` instead of a raw `torch.Tensor`.
+    """
+    return output.pooler_output if hasattr(output, "pooler_output") else output
+
+
 def load_clip_filter(model_id: str = "openai/clip-vit-base-patch32") -> Dict[str, Any]:
     """
-    Loads OpenAI CLIP ViT-B/32 (~350 MB VRAM in FP16) to retrieve the top-K
-    question-relevant frames from the KFS keyframe pool before VLM inference.
+    Loads OpenAI CLIP ViT-B/32 (~350 MB VRAM in FP16) to rank and retrieve
+    the top-K question-relevant keyframes before multi-image VLM inference.
     """
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
@@ -212,9 +206,13 @@ def encode_keyframes_clip(
 ) -> torch.Tensor:
     """
     Encodes all KFS-selected frames into L2-normalized CLIP embeddings in small
-    mini-batches (`batch_size=32`) so VRAM stays flat even when `max_kfs_frames=None`
-    produces hundreds of keyframes. Computed ONCE per video, not per question.
+    mini-batches (`batch_size=32`). Computed ONCE per video, not per question.
     """
+    if not sampled_video:
+        return torch.empty(
+            (0, 512), device=clip_bundle["device"], dtype=clip_bundle["dtype"]
+        )
+
     processor = clip_bundle["processor"]
     model = clip_bundle["model"]
     device = clip_bundle["device"]
@@ -228,7 +226,9 @@ def encode_keyframes_clip(
         inputs = processor(images=batch_images, return_tensors="pt")
         pixel_values = inputs["pixel_values"].to(device, dtype=dtype)
 
-        img_embeds = model.get_image_features(pixel_values=pixel_values)
+        img_embeds = _unwrap_clip_features(
+            model.get_image_features(pixel_values=pixel_values)
+        )
         img_embeds = img_embeds / img_embeds.norm(dim=-1, keepdim=True)
         all_embeds.append(img_embeds)
 
@@ -236,65 +236,67 @@ def encode_keyframes_clip(
 
 
 @torch.no_grad()
-def select_top_k_for_question(
+def rank_frames_for_questions(
     clip_bundle: Dict[str, Any],
-    sampled_video: List[Dict[str, Any]],
     image_embeds: torch.Tensor,
-    question: str,
-    top_k: int = 4,
-) -> List[Dict[str, Any]]:
+    questions: List[str],
+    max_top_k: int,
+) -> List[List[int]]:
     """
-    Picks the `top_k` most question-relevant frames using precomputed CLIP image
-    embeddings, then re-sorts them chronologically.
-    Keeping `top_k=4` ensures BLIP-VQA always sees a crisp 2x2 grid.
+    Vectorized CLIP retrieval: encodes all questions for a scene in one batch,
+    computes cosine similarity against all keyframe embeddings in one matrix
+    multiply, and returns the top-`max_top_k` indices ordered by relevance
+    for each question.
     """
-    if len(sampled_video) <= top_k:
-        return sampled_video
+    num_frames = image_embeds.shape[0]
+    if num_frames == 0:
+        return [[] for _ in questions]
+    if num_frames <= max_top_k:
+        base_indices = list(range(num_frames))
+        return [base_indices for _ in questions]
 
     processor = clip_bundle["processor"]
     model = clip_bundle["model"]
     device = clip_bundle["device"]
 
     text_inputs = processor(
-        text=[question], return_tensors="pt", padding=True, truncation=True
+        text=questions, return_tensors="pt", padding=True, truncation=True
     ).to(device)
-    text_embeds = model.get_text_features(**text_inputs)
+    text_embeds = _unwrap_clip_features(model.get_text_features(**text_inputs))
     text_embeds = text_embeds / text_embeds.norm(dim=-1, keepdim=True)
 
-    # Cosine similarity between the question and every pre-encoded keyframe
-    scores = (image_embeds @ text_embeds.T).squeeze(-1)
-    top_indices = torch.topk(scores, k=top_k).indices.cpu().tolist()
-
-    # Re-sort chronologically so temporal order is preserved for the VLM
-    return [sampled_video[i] for i in sorted(top_indices)]
+    # (num_questions, num_frames) cosine similarity matrix
+    scores = text_embeds @ image_embeds.T
+    top_indices = torch.topk(scores, k=max_top_k, dim=-1).indices.cpu().tolist()
+    return top_indices
 
 
-def load_small_vlm(model_id: str = "Salesforce/blip-vqa-base") -> Dict[str, Any]:
+def load_small_vlm(
+    model_id: str = "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
+) -> Dict[str, Any]:
     """
-    Loads Salesforce/blip-vqa-base (~385M params) onto GPU in FP16 (~1.1 GB VRAM),
-    making it lightweight and safe for a 6 GB GTX 980 Ti alongside CLIP.
+    Loads HuggingFaceTB/SmolVLM2-2.2B-Instruct in FP16 (~4.4 GB VRAM) with
+    `do_image_splitting=False` so each keyframe uses 1 visual tile (64 tokens),
+    allowing up to Top-32 frames to run safely inside a 6 GB GTX 980 Ti.
     """
-    # Use CUDA on the GTX 980 Ti if available, otherwise fall back to CPU
     device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    # FP16 halves VRAM usage and speeds up inference on GPU; CPU requires FP32
     dtype = torch.float16 if device == "cuda" else torch.float32
 
-    # BlipProcessor handles image resizing/normalization and text tokenization
-    processor = BlipProcessor.from_pretrained(model_id)
+    # Disable multi-crop image splitting so 32 frames stay well within 6 GB VRAM
+    processor = AutoProcessor.from_pretrained(model_id, do_image_splitting=False)
 
-    # Load pretrained weights in target precision and transfer to GPU
-    model = BlipForQuestionAnswering.from_pretrained(model_id, torch_dtype=dtype).to(
-        device
-    )
+    # Eager attention + FP16 ensures compatibility with Maxwell GPUs (GTX 980 Ti)
+    model = AutoModelForImageTextToText.from_pretrained(
+        model_id,
+        torch_dtype=dtype,
+        attn_implementation="eager",
+    ).to(device)
 
-    processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+    # processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+    # model = AutoModelForCausalLM.from_pretrained(
+    #     "Qwen/Qwen2.5-VL-7B-Instruct", device_map="auto", attn_implementation="sdpa"
+    # )
 
-    model = AutoModelForCausalLM.from_pretrained(
-        "Qwen/Qwen2.5-VL-7B-Instruct", device_map="auto", attn_implementation="sdpa"
-    )
-
-    # Set to evaluation mode (disables dropout and training overhead)
     model.eval()
 
     return {
@@ -305,36 +307,6 @@ def load_small_vlm(model_id: str = "Salesforce/blip-vqa-base") -> Dict[str, Any]
     }
 
 
-def _pack_frames_with_timestamps(
-    keyframes: List[Dict[str, Any]],
-    tile_size: Tuple[int, int] = (224, 168),
-) -> Image.Image:
-    """
-    Arranges chronological {frame, timestamp} pairs into a single contact sheet
-    with burned-in timestamps so a single-image VLM can reason across time.
-    """
-    num_frames = max(1, len(keyframes))
-    cols = math.ceil(math.sqrt(num_frames))
-    rows = math.ceil(num_frames / cols)
-    tile_w, tile_h = tile_size
-
-    grid = Image.new("RGB", (cols * tile_w, rows * tile_h), color=(0, 0, 0))
-    draw = ImageDraw.Draw(grid)
-
-    for idx, item in enumerate(keyframes):
-        row, col = divmod(idx, cols)
-        x0, y0 = col * tile_w, row * tile_h
-
-        tile = item["frame"].resize((tile_w, tile_h), Image.Resampling.BILINEAR)
-        grid.paste(tile, (x0, y0))
-
-        # Draw a small dark badge in the top-left corner of each tile with its timestamp
-        draw.rectangle([x0, y0, x0 + 85, y0 + 16], fill=(0, 0, 0))
-        draw.text((x0 + 4, y0 + 2), f"t={item['timestamp']}s", fill=(255, 255, 0))
-
-    return grid
-
-
 @torch.no_grad()
 def ask_vlm(
     vlm_bundle: Dict[str, Any],
@@ -343,23 +315,42 @@ def ask_vlm(
     options: Optional[List[str]] = None,
 ) -> str:
     """
-    Passes the chronological keyframe contact sheet and VSI-Bench question
-    to BLIP-VQA and returns the model's predicted answer string.
+    Passes chronological keyframes natively to SmolVLM2 via chat-template
+    <image> placeholders and returns only the newly generated answer string.
     """
+    if not keyframes:
+        return ""
+
+    frames = [item["frame"] for item in keyframes]
+    timestamps = ", ".join(f"{item['timestamp']}s" for item in keyframes)
 
     if options:
         choices_str = " ".join(options)
-        prompt = f"Question: {question} Options: {choices_str}. Answer:"
+        query_text = (
+            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"Question: {question}\n"
+            f"Options: {choices_str}\n"
+            "Reply with only the option letter (A, B, C, or D)."
+        )
     else:
-        prompt = f"Question: {question} Answer with a number:"
+        query_text = (
+            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"Question: {question}\n"
+            "Reply with only a single number."
+        )
+
+    # SmolVLM2 requires one {"type": "image"} entry per frame in the chat message
+    content = [{"type": "image"} for _ in frames]
+    content.append({"type": "text", "text": query_text})
+    messages = [{"role": "user", "content": content}]
 
     processor = vlm_bundle["processor"]
     model = vlm_bundle["model"]
     device = vlm_bundle["device"]
     dtype = vlm_bundle["dtype"]
 
-    # Prepare image & text tensors and cast floating-point tensors to FP16 on GPU
-    inputs = processor(images=keyframes, text=prompt, return_tensors="pt")
+    prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
+    inputs = processor(text=prompt, images=frames, return_tensors="pt")
     inputs = {
         key: (
             val.to(device, dtype=dtype) if val.is_floating_point() else val.to(device)
@@ -367,8 +358,11 @@ def ask_vlm(
         for key, val in inputs.items()
     }
 
-    output_ids = model.generate(**inputs, max_new_tokens=12)
-    return processor.decode(output_ids[0], skip_special_tokens=True).strip()
+    prompt_len = inputs["input_ids"].shape[1]
+    output_ids = model.generate(**inputs, max_new_tokens=12, do_sample=False)
+    return processor.decode(
+        output_ids[0, prompt_len:], skip_special_tokens=True
+    ).strip()
 
 
 # =====================================================================
@@ -381,19 +375,16 @@ def _score_multiple_choice(
     Scores multiple-choice questions (returns 1.0 if correct, 0.0 otherwise).
     Accepts either the option letter (e.g., 'B') or the option's text content.
     """
-    # 1. Check if the model predicted a standalone option letter (A, B, C, or D)
     letter_match = re.search(r"\b([a-d])\b", prediction)
     if letter_match and letter_match.group(1) == ground_truth:
         return 1.0
 
-    # 2. Otherwise, check if the model wrote out the text of the ground-truth option
     for option in options:
         opt_lower = option.lower().strip()
         is_gt_option = opt_lower.startswith(f"{ground_truth}.") or opt_lower.startswith(
             f"({ground_truth})"
         )
         if is_gt_option:
-            # Strip the leading 'a.' or '(a)' prefix to compare the choice text itself
             option_body = re.sub(r"^\(?[a-d]\)?\.?\s*", "", opt_lower)
             if option_body and option_body in prediction:
                 return 1.0
@@ -420,8 +411,6 @@ def _score_numerical_mra(prediction: str, ground_truth: str) -> float:
         return 1.0 if pred_val == 0.0 else 0.0
 
     relative_error = abs(pred_val - gt_val) / abs(gt_val)
-
-    # Thresholds [0.50, 0.55, ..., 0.95] correspond to max allowed errors [50%, 45%, ..., 5%]
     thresholds = np.linspace(0.50, 0.95, 10)
     passed = [1.0 if relative_error < (1.0 - t) else 0.0 for t in thresholds]
     return float(np.mean(passed))
@@ -455,9 +444,6 @@ def iter_vsi_videos(
     """
     Streams VSI-Bench videos one dataset archive at a time (`arkitscenes.zip`,
     `scannet.zip`, `scannetpp.zip`), yielding `(scene_name, local_mp4_path)`.
-
-    If `target_scenes` is provided, only matching videos are extracted and
-    remaining archives are skipped once all targets have been yielded.
     """
     repo_id = "nyu-visionx/VSI-Bench"
     archives = ("arkitscenes.zip", "scannet.zip", "scannetpp.zip")
@@ -467,7 +453,6 @@ def iter_vsi_videos(
     base_dir.mkdir(parents=True, exist_ok=True)
 
     for zip_name in archives:
-        # Stop downloading further archives if all target scenes were already found
         if remaining is not None and len(remaining) == 0:
             break
 
@@ -498,7 +483,6 @@ def iter_vsi_videos(
 
                     yield scene_name, extracted_path
         finally:
-            # Always delete extracted MP4s and the zip archive after finishing this batch
             if cleanup:
                 print(f"[Storage] Removing temporary files for {zip_name}...")
                 shutil.rmtree(extract_dir, ignore_errors=True)
@@ -510,23 +494,26 @@ def iter_vsi_videos(
 # =====================================================================
 def main(
     config: str = "debiased",
-    max_videos: Optional[int] = 10,
+    max_videos: Optional[int] = 5,
     max_kfs_frames: Optional[int] = None,
-    vlm_top_k: int = 4,
+    top_k_values: Sequence[int] = (8, 16, 32),
     clip_batch_size: int = 32,
+    video_cache_dir: str = "./vsi_videos",
 ) -> None:
     """
     Evaluates all swappable KFS methods on VSI-Bench (up to `max_videos`) using:
       Stage 1: Question-agnostic KFS extraction + intrinsic quality metrics
-      Stage 2: Mini-batched CLIP embedding + Top-K retrieval + BLIP-VQA scoring
+      Stage 2: Batched CLIP embedding + Top-K retrieval + SmolVLM2 scoring
     """
+    top_k_list = sorted(set(top_k_values))
+    max_top_k = max(top_k_list)
+
     # 1. Load VSI-Bench questions and group them by scene
     vsi_questions = load_vsi_bench(config=config, split="test")
     questions_by_scene: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for q in vsi_questions:
         questions_by_scene[q["scene_name"]].append(q)
 
-    # Optionally limit the evaluation to the first N scenes
     all_scenes = sorted(questions_by_scene.keys())
     selected_scenes = set(all_scenes[:max_videos] if max_videos else all_scenes)
     total_q = sum(len(questions_by_scene[s]) for s in selected_scenes)
@@ -536,23 +523,21 @@ def main(
         f"{len(selected_scenes)} videos."
     )
 
-    # 2. Load CLIP retriever (~350 MB VRAM) and BLIP-VQA (~1.1 GB VRAM) once on GPU
+    # 2. Load CLIP retriever (~350 MB VRAM) and SmolVLM2-2.2B (~4.4 GB VRAM) once on GPU
     clip_bundle = load_clip_filter("openai/clip-vit-base-patch32")
-    vlm_bundle = (
-        load_small_vlm()
-    )  # load_small_vlm(vision_model_id="Salesforce/blip-image-captioning-base")
+    vlm_bundle = load_small_vlm("HuggingFaceTB/SmolVLM2-2.2B-Instruct")
 
     # 3. Define the swappable KFS methods to benchmark (including Uniform baseline)
     kfs_methods = [
         UniformSamplingMethod(step=30),
-        # FourierMethod(threshold=0.65, blur_thresh=15.0),
-        # PixelIntensityMethod(threshold=45.0),
-        # ColorHistogramMethod(threshold=0.35, grid_size=(2, 2)),
-        # LocalDescriptorMethod(threshold=0.70, n_features=500),
-        # LucasKanadeOpticalFlowMethod(
-        #     threshold=85.0, max_corners=250, min_survival_ratio=0.45
-        # ),
-        # FarnebackOpticalFlowMethod(threshold=25.0, grid_size=(160, 120)),
+        FourierMethod(threshold=0.65, blur_thresh=15.0),
+        PixelIntensityMethod(threshold=45.0),
+        ColorHistogramMethod(threshold=0.35, grid_size=(2, 2)),
+        LocalDescriptorMethod(threshold=0.70, n_features=500),
+        LucasKanadeOpticalFlowMethod(
+            threshold=85.0, max_corners=250, min_survival_ratio=0.45
+        ),
+        FarnebackOpticalFlowMethod(threshold=25.0, grid_size=(160, 120)),
         EgoMotionAndCascadeKFS(
             flow_trigger_thresh=45,
             static_sad_thresh=20,
@@ -565,19 +550,22 @@ def main(
     # 4. Stream through VSI-Bench scenes and evaluate every KFS method
     stats = defaultdict(
         lambda: {
-            "acc": [],
+            "acc_by_k": defaultdict(list),
             "selected_frames": [],
             "compression_ratio": [],
             "avg_sharpness": [],
-            "top-K": [],
             "latency_ms": [],
         }
     )
 
     for vid_idx, (scene_name, video_path) in enumerate(
-        iter_vsi_videos(target_scenes=selected_scenes, cleanup=True), start=1
+        iter_vsi_videos(
+            target_scenes=selected_scenes, cache_dir=video_cache_dir, cleanup=True
+        ),
+        start=1,
     ):
         scene_questions = questions_by_scene[scene_name]
+        question_texts = [q["question"] for q in scene_questions]
         print(
             f"\n[Video {vid_idx}/{len(selected_scenes)}] "
             f"Scene '{scene_name}' ({len(scene_questions)} questions)"
@@ -598,24 +586,25 @@ def main(
             stats[method.name]["avg_sharpness"].append(kfs_metrics["avg_sharpness"])
             stats[method.name]["latency_ms"].append(kfs_metrics["latency_ms_per_frame"])
 
-            # Pre-encode keyframes in mini-batches of 32 (prevents OOM when max_kfs_frames=None)
+            # Pre-encode keyframes and rank top-`max_top_k` frames for all scene questions at once
             image_embeds = encode_keyframes_clip(
                 clip_bundle=clip_bundle,
                 sampled_video=sampled_video,
                 batch_size=clip_batch_size,
             )
+            ranked_indices_per_q = rank_frames_for_questions(
+                clip_bundle=clip_bundle,
+                image_embeds=image_embeds,
+                questions=question_texts,
+                max_top_k=max_top_k,
+            )
 
-            # Stage 2: Retrieve top-K frames per question via CLIP and query BLIP-VQA
-            for k in [8, 16, 32]:
-                stats[method.name]["top-k"].append(k)
-                for q in scene_questions:
-                    top_frames = select_top_k_for_question(
-                        clip_bundle=clip_bundle,
-                        sampled_video=sampled_video,
-                        image_embeds=image_embeds,
-                        question=q["question"],
-                        top_k=k,
-                    )
+            # Stage 2: Slice top-K frames per question (sorted chronologically) and query SmolVLM2
+            for k in top_k_list:
+                for q, ranked_indices in zip(scene_questions, ranked_indices_per_q):
+                    chosen_indices = sorted(ranked_indices[:k])
+                    top_frames = [sampled_video[i] for i in chosen_indices]
+
                     vlm_answer = ask_vlm(
                         vlm_bundle=vlm_bundle,
                         keyframes=top_frames,
@@ -627,26 +616,28 @@ def main(
                         ground_truth=q["ground_truth"],
                         options=q["options"],
                     )
-                    stats[method.name]["acc"].append(acc)
+                    stats[method.name]["acc_by_k"][k].append(acc)
 
-            # Free per-video CLIP embedding tensor before moving to the next KFS method
             del image_embeds
-
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    # 5. Print comprehensive comparison table (Intrinsic KFS + Downstream VLM)
-    print("\n" + "=" * 108)
+    # 5. Print comprehensive comparison table (Intrinsic KFS + Per-Top-K VLM Accuracies)
+    k_headers = " | ".join(f"{f'Top-{k} Acc':>10}" for k in top_k_list)
+    header = (
+        f"{'KFS Method':<32} | {'Avg KFs':>7} | {'Keep %':>6} | "
+        f"{'Sharpness':>9} | {'ms/frame':>8} | {k_headers}"
+    )
+    table_width = len(header)
+
+    print("\n" + "=" * table_width)
     print(
         f"VSI-BENCH ({config.upper()}) TWO-STAGE SUMMARY — "
-        f"{len(selected_scenes)} VIDEOS (CLIP Top-{vlm_top_k} -> BLIP-VQA)"
+        f"{len(selected_scenes)} VIDEOS (CLIP Top-{top_k_list} -> SmolVLM2-2.2B)"
     )
-    print("=" * 108)
-    print(
-        f"{'KFS Method':<32} | {'Avg KFs':>7} | {'Keep %':>6} | "
-        f"{'Sharpness':>9} | {'ms/frame':>8} | {'VLM Acc':>8}"
-    )
-    print("-" * 108)
+    print("=" * table_width)
+    print(header)
+    print("-" * table_width)
 
     for method in kfs_methods:
         s = stats[method.name]
@@ -658,14 +649,24 @@ def main(
         )
         sharp = float(np.mean(s["avg_sharpness"])) if s["avg_sharpness"] else 0.0
         lat_ms = float(np.mean(s["latency_ms"])) if s["latency_ms"] else 0.0
-        mean_acc = float(np.mean(s["acc"])) * 100.0 if s["acc"] else 0.0
+
+        k_cells = []
+        for k in top_k_list:
+            k_scores = s["acc_by_k"][k]
+            k_acc = float(np.mean(k_scores)) * 100.0 if k_scores else 0.0
+            k_cells.append(f"{k_acc:>9.2f}%")
+        k_row = " | ".join(k_cells)
 
         print(
             f"{method.name:<32} | {avg_kfs:>7.1f} | {keep_pct:>5.1f}% | "
-            f"{sharp:>9.1f} | {lat_ms:>8.2f} | {mean_acc:>7.2f}%"
+            f"{sharp:>9.1f} | {lat_ms:>8.2f} | {k_row}"
         )
 
 
 if __name__ == "__main__":
-    # Safe to run with max_kfs_frames=None on GTX 980 Ti (6 GB VRAM)
-    main(config="debiased", max_videos=5, max_kfs_frames=None, vlm_top_k=6)
+    main(
+        config="debiased",
+        max_videos=5,
+        max_kfs_frames=None,
+        top_k_values=(8, 16, 32),
+    )
