@@ -56,7 +56,6 @@ from methods import (
     QuaternionFourierFusionMethod,
 )
 
-
 # =====================================================================
 # 0. SWAPPABLE VQA / VLM MODEL REGISTRY (CHANGE MODEL IN ONE PLACE)
 # =====================================================================
@@ -726,9 +725,7 @@ def _ask_blip2_qformer(
         visual_token_chunks.append(proj_tokens)
 
     all_visual_embeds = torch.cat(visual_token_chunks, dim=0)
-    all_visual_embeds = all_visual_embeds.reshape(
-        1, -1, all_visual_embeds.shape[-1]
-    )
+    all_visual_embeds = all_visual_embeds.reshape(1, -1, all_visual_embeds.shape[-1])
     visual_mask = torch.ones(
         all_visual_embeds.size()[:-1], dtype=torch.long, device=device
     )
@@ -750,9 +747,7 @@ def _ask_blip2_qformer(
         attention_mask=attention_mask,
         max_new_tokens=max_new_tokens,
     )
-    return processor.tokenizer.decode(
-        output_ids[0], skip_special_tokens=True
-    ).strip()
+    return processor.tokenizer.decode(output_ids[0], skip_special_tokens=True).strip()
 
 
 @torch.no_grad()
@@ -1054,7 +1049,9 @@ def main(
                     )
                     stats[method.name]["acc_by_k"][k].append(acc)
                     if k == max(top_k_list):
-                        stats[method.name]["acc_by_type"][q["question_type"]].append(acc)
+                        stats[method.name]["acc_by_type"][q["question_type"]].append(
+                            acc
+                        )
 
             del image_embeds
             if torch.cuda.is_available():
