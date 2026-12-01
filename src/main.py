@@ -530,14 +530,14 @@ def main(
     # 3. Define the swappable KFS methods to benchmark (including Uniform baseline)
     kfs_methods = [
         UniformSamplingMethod(step=30),
-        FourierMethod(threshold=0.65, blur_thresh=15.0),
-        PixelIntensityMethod(threshold=85.0),
-        ColorHistogramMethod(threshold=0.85, grid_size=(2, 2)),
+        FourierMethod(threshold=0.60, blur_thresh=15.0),
+        PixelIntensityMethod(threshold=70.0),
+        ColorHistogramMethod(threshold=0.70, grid_size=(2, 2)),
         LocalDescriptorMethod(threshold=0.90, n_features=500),
         LucasKanadeOpticalFlowMethod(
-            threshold=95.0, max_corners=250, min_survival_ratio=0.45
+            threshold=75.0, max_corners=250, min_survival_ratio=0.65
         ),
-        FarnebackOpticalFlowMethod(threshold=85.0, grid_size=(160, 120)),
+        FarnebackOpticalFlowMethod(threshold=75.0, grid_size=(160, 120)),
         EgoMotionAndCascadeKFS(
             flow_trigger_thresh=45,
             static_sad_thresh=20,
