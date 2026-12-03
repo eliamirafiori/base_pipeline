@@ -247,6 +247,77 @@ def encode_keyframes_clip(
 
 
 @torch.no_grad()
+def rank_frames_clip_nms(
+    clip_bundle,
+    image_embeds,
+    questions,
+    max_top_k,
+    sim_threshold=0.90,
+    timestamps=None,
+    min_gap_sec=0.0,
+):
+    """
+    CLIP Non-Maximum Suppression: picks highest-relevance frames first and
+    suppresses candidates too visually similar (or too close in time) to
+    already-selected frames, backfilling if needed to reach up to `max_top_k`.
+    """
+    num_frames = image_embeds.shape[0]
+    if num_frames == 0 or not questions:
+        return [[] for _ in questions]
+
+    processor = clip_bundle["processor"]
+    model = clip_bundle["model"]
+    device = clip_bundle["device"]
+
+    text_inputs = processor(
+        text=questions, return_tensors="pt", padding=True, truncation=True
+    ).to(device)
+    text_embeds = _unwrap_clip_features(model.get_text_features(**text_inputs))
+    text_embeds = text_embeds / text_embeds.norm(dim=-1, keepdim=True)
+
+    rel_np = (text_embeds @ image_embeds.T).float().cpu().numpy()
+    sim_np = (image_embeds @ image_embeds.T).float().cpu().numpy()
+    ts_np = np.asarray(timestamps, dtype=np.float32) if timestamps is not None else None
+
+    k = min(max_top_k, num_frames)
+    ranked = []
+
+    for q_i in range(len(questions)):
+        order = np.argsort(-rel_np[q_i]).tolist()
+        kept = []
+        suppressed = set()
+
+        for cand in order:
+            if cand in suppressed:
+                continue
+            kept.append(int(cand))
+            if len(kept) == k:
+                break
+            for other in order:
+                if other == cand or other in kept or other in suppressed:
+                    continue
+                too_similar = float(sim_np[cand, other]) >= sim_threshold
+                too_close_in_time = (
+                    ts_np is not None
+                    and min_gap_sec > 0.0
+                    and abs(float(ts_np[cand] - ts_np[other])) < min_gap_sec
+                )
+                if too_similar or too_close_in_time:
+                    suppressed.add(other)
+
+        if len(kept) < k:
+            for cand in order:
+                if int(cand) not in kept:
+                    kept.append(int(cand))
+                if len(kept) == k:
+                    break
+
+        ranked.append(kept)
+
+    return ranked
+
+
+@torch.no_grad()
 def compute_clip_diversity(image_embeds: torch.Tensor) -> float:
     """1.0 - mean off-diagonal cosine similarity (higher = more diverse viewpoints)."""
     n = image_embeds.shape[0]
@@ -258,7 +329,7 @@ def compute_clip_diversity(image_embeds: torch.Tensor) -> float:
 
 
 @torch.no_grad()
-def rank_frames_for_questions(
+def rank_frames_clip_diversity(
     clip_bundle: Dict[str, Any],
     image_embeds: torch.Tensor,
     questions: List[str],
@@ -659,7 +730,7 @@ def main(
             )
             stats[method.name]["diversity"].append(compute_clip_diversity(image_embeds))
 
-            ranked_indices_per_q = rank_frames_for_questions(
+            ranked_indices_per_q = rank_frames_clip_diversity(
                 clip_bundle=clip_bundle,
                 image_embeds=image_embeds,
                 questions=question_texts,
