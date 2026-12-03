@@ -1,6 +1,7 @@
 from collections import defaultdict
 from pathlib import Path
 import re
+import os
 import shutil
 import time
 import zipfile
@@ -110,9 +111,9 @@ def perform_kfs(
 
         if frame_idx == 0:
             kfs_method.set_reference(frame_bgr)
-            is_keyframe = True
+            score, is_keyframe = 0.0, True
         else:
-            _, is_keyframe, current_features = kfs_method.evaluate_frame(frame_bgr)
+            score, is_keyframe, current_features = kfs_method.evaluate_frame(frame_bgr)
             if is_keyframe:
                 kfs_method.set_reference(frame_bgr, current_features)
 
@@ -129,7 +130,10 @@ def perform_kfs(
                 {
                     "frame": Image.fromarray(frame_rgb),
                     "timestamp": round(frame_idx / fps, 2),
-                    "sharpness": sharpness,
+                    "sharpness": round(sharpness, 1),
+                    "trigger_score": round(float(score), 3),
+                    "motion_label": getattr(kfs_method, "last_motion_label", "N/A"),
+                    "stage_reached": getattr(kfs_method, "last_stage_reached", 0),
                 }
             )
 
@@ -143,6 +147,9 @@ def perform_kfs(
         sampled_video = [sampled_video[i] for i in even_indices]
         sharpness_scores = [sharpness_scores[i] for i in even_indices]
 
+    timestamps = [item["timestamp"] for item in sampled_video]
+    max_gap_sec = float(np.max(np.diff(timestamps))) if len(timestamps) > 1 else 0.0
+
     total_frames = max(1, frame_idx)
     selected_count = len(sampled_video)
     metrics = {
@@ -150,6 +157,7 @@ def perform_kfs(
         "selected_frames": float(selected_count),
         "compression_ratio": selected_count / total_frames,
         "avg_sharpness": float(np.mean(sharpness_scores)) if sharpness_scores else 0.0,
+        "max_gap_sec": max_gap_sec,
         "latency_ms_per_frame": (elapsed_sec * 1000.0) / total_frames,
     }
 
@@ -227,44 +235,78 @@ def _get_yes_no_token_ids(tokenizer):
     return sorted(yes_ids), sorted(no_ids)
 
 
+def _get_yes_no_token_ids(tokenizer):
+    """Finds single-token IDs for Yes and No variants in the VLM tokenizer."""
+    yes_ids = set()
+    no_ids = set()
+
+    for word in ("Yes", "yes", "YES", " True", "True"):
+        ids = tokenizer.encode(word, add_special_tokens=False)
+        if len(ids) == 1:
+            yes_ids.add(ids[0])
+
+    for word in ("No", "no", "NO", " False", "False"):
+        ids = tokenizer.encode(word, add_special_tokens=False)
+        if len(ids) == 1:
+            no_ids.add(ids[0])
+
+    return sorted(yes_ids), sorted(no_ids)
+
+
 @torch.no_grad()
 def rank_frames_with_yes_no(
-    vlm_bundle,
+    decision_bundle,
     sampled_video,
     questions,
     max_top_k,
-    batch_size=16,
+    batch_size=32,
     score_size=(256, 192),
+    score_min_pixels=64 * 28 * 28,
+    score_max_pixels=96 * 28 * 28,
 ):
     """
-    Per-frame Yes/No logit selector (no windows, no text generation):
-    Scores each individual keyframe by P("Yes" | frame, question) using a
-    batched single-token forward pass and returns the top-`max_top_k` frame indices.
+    Fast batched Per-Frame Yes/No logit selector:
+      - Always ranks frames (fixes prefix-slice bug when num_frames <= max_top_k).
+      - Temporarily reduces image processor pixel bounds during Yes/No scoring so
+        small frames aren't upscaled back to 256+ visual tokens.
+      - Batches (question, frame) pairs across the entire scene in full GPU batches.
     """
     num_frames = len(sampled_video)
-    if num_frames == 0:
+    if num_frames == 0 or not questions:
         return [[] for _ in questions]
-    if num_frames <= max_top_k:
-        return [list(range(num_frames)) for _ in questions]
 
-    processor = vlm_bundle["processor"]
-    model = vlm_bundle["model"]
-    device = vlm_bundle["device"]
-    dtype = vlm_bundle["dtype"]
+    processor = decision_bundle["processor"]
+    model = decision_bundle["model"]
+    device = decision_bundle["device"]
+    dtype = decision_bundle["dtype"]
 
     yes_ids, no_ids = _get_yes_no_token_ids(processor.tokenizer)
-
-    # Resize frames once per video for fast batched relevance scoring
     small_frames = [
         item["frame"].resize(score_size, Image.BILINEAR) for item in sampled_video
     ]
 
-    # Ensure left-padding so logits[:, -1] is always the last prompt token
+    # Temporarily lower visual token budget for fast relevance scoring, then restore
+    img_proc = getattr(processor, "image_processor", None)
+    orig_min = getattr(img_proc, "min_pixels", None)
+    orig_max = getattr(img_proc, "max_pixels", None)
+    orig_size = (
+        dict(img_proc.size)
+        if isinstance(getattr(img_proc, "size", None), dict)
+        else None
+    )
+    if orig_min is not None:
+        img_proc.min_pixels = score_min_pixels
+    if orig_max is not None:
+        img_proc.max_pixels = score_max_pixels
+    if orig_size is not None and "shortest_edge" in orig_size:
+        img_proc.size["shortest_edge"] = score_min_pixels
+        img_proc.size["longest_edge"] = score_max_pixels
+
     orig_padding_side = getattr(processor.tokenizer, "padding_side", "right")
     processor.tokenizer.padding_side = "left"
 
-    ranked_per_question = []
     try:
+        prompts_by_q = []
         for question in questions:
             messages = [
                 {
@@ -282,51 +324,60 @@ def rank_frames_with_yes_no(
                     ],
                 }
             ]
-            single_prompt = processor.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
-            )
-
-            frame_scores = []
-            for start in range(0, num_frames, batch_size):
-                batch_imgs = small_frames[start : start + batch_size]
-                batch_prompts = [single_prompt] * len(batch_imgs)
-                nested_imgs = [[img] for img in batch_imgs]
-
-                inputs = processor(
-                    text=batch_prompts,
-                    images=nested_imgs,
-                    padding=True,
-                    return_tensors="pt",
+            prompts_by_q.append(
+                processor.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True
                 )
-                inputs = {
-                    k: (
-                        v.to(device, dtype=dtype)
-                        if v.is_floating_point()
-                        else v.to(device)
-                    )
-                    for k, v in inputs.items()
-                }
-
-                # Single forward pass -> read next-token Yes vs No probability
-                next_logits = model(**inputs).logits[:, -1, :].float()
-                yes_logit = torch.logsumexp(next_logits[:, yes_ids], dim=-1)
-                no_logit = torch.logsumexp(next_logits[:, no_ids], dim=-1)
-
-                probs = torch.softmax(
-                    torch.stack([yes_logit, no_logit], dim=-1), dim=-1
-                )[:, 0]
-                frame_scores.extend(probs.cpu().tolist())
-
-            top_indices = (
-                torch.topk(torch.tensor(frame_scores), k=max_top_k)
-                .indices.cpu()
-                .tolist()
             )
-            ranked_per_question.append(top_indices)
+
+        pairs = [
+            (q_idx, f_idx)
+            for q_idx in range(len(questions))
+            for f_idx in range(num_frames)
+        ]
+        score_matrix = np.zeros((len(questions), num_frames), dtype=np.float32)
+
+        for start in range(0, len(pairs), batch_size):
+            batch_pairs = pairs[start : start + batch_size]
+            batch_prompts = [prompts_by_q[q_i] for q_i, _ in batch_pairs]
+            nested_imgs = [[small_frames[f_i]] for _, f_i in batch_pairs]
+
+            inputs = processor(
+                text=batch_prompts,
+                images=nested_imgs,
+                padding=True,
+                return_tensors="pt",
+            )
+            inputs = {
+                k: (
+                    v.to(device, dtype=dtype) if v.is_floating_point() else v.to(device)
+                )
+                for k, v in inputs.items()
+            }
+
+            next_logits = model(**inputs).logits[:, -1, :].float()
+            yes_logit = torch.logsumexp(next_logits[:, yes_ids], dim=-1)
+            no_logit = torch.logsumexp(next_logits[:, no_ids], dim=-1)
+
+            probs = (
+                torch.softmax(torch.stack([yes_logit, no_logit], dim=-1), dim=-1)[:, 0]
+                .cpu()
+                .numpy()
+            )
+
+            for (q_i, f_i), prob in zip(batch_pairs, probs):
+                score_matrix[q_i, f_i] = float(prob)
+
+        k = min(max_top_k, num_frames)
+        return np.argsort(-score_matrix, axis=-1)[:, :k].tolist()
     finally:
         processor.tokenizer.padding_side = orig_padding_side
-
-    return ranked_per_question
+        if orig_min is not None:
+            img_proc.min_pixels = orig_min
+        if orig_max is not None:
+            img_proc.max_pixels = orig_max
+        if orig_size is not None:
+            img_proc.size = orig_size
 
 
 @torch.no_grad()
@@ -492,11 +543,11 @@ def iter_vsi_videos(target_scenes=None, cache_dir="./vsi_videos", cleanup=True):
 # =====================================================================
 def main(
     config="debiased",
-    max_videos=5,
+    max_videos=None,
     max_kfs_frames=None,
     top_k_values=(8, 16, 32),
-    yes_no_batch_size=16,
-    video_cache_dir="./vsi_videos",
+    yes_no_batch_size=32,
+    video_cache_dir=os.environ.get("VSI_CACHE_DIR", "./vsi_videos"),
 ):
     """
     Evaluates all swappable KFS methods on VSI-Bench using:
@@ -521,10 +572,15 @@ def main(
         f"{len(selected_scenes)} videos."
     )
 
+    # Swap DECISION_MODEL independently (e.g. "Qwen/Qwen3-VL-2B-Instruct", "Qwen/Qwen3.5-2B", "HuggingFaceTB/SmolVLM2-2.2B-Instruct")
+    DECISION_MODEL = "Qwen/Qwen3-VL-4B-Instruct"
     VLM_MODEL = "Qwen/Qwen3-VL-4B-Instruct"
 
-    # 2. Load the VLM once (handles both per-frame Yes/No scoring and Stage 2 VQA)
+    # 2. Load Decision VLM and Answer VLM (shares weights when both use the same model)
     vlm_bundle = load_vlm(VLM_MODEL)
+    decision_bundle = (
+        vlm_bundle if DECISION_MODEL == VLM_MODEL else load_vlm(DECISION_MODEL)
+    )
 
     # 3. Define the swappable KFS methods to benchmark (including Uniform baseline)
     kfs_methods = [
@@ -553,6 +609,7 @@ def main(
             "selected_frames": [],
             "compression_ratio": [],
             "avg_sharpness": [],
+            "max_gap_sec": [],
             "latency_ms": [],
         }
     )
@@ -571,6 +628,7 @@ def main(
         )
 
         for method in kfs_methods:
+            t_m = time.perf_counter()
             # Stage 1: Extract keyframes once per video (question-agnostic)
             sampled_video, kfs_metrics = perform_kfs(
                 video_path=video_path,
@@ -583,11 +641,12 @@ def main(
                 kfs_metrics["compression_ratio"]
             )
             stats[method.name]["avg_sharpness"].append(kfs_metrics["avg_sharpness"])
+            stats[method.name]["max_gap_sec"].append(kfs_metrics["max_gap_sec"])
             stats[method.name]["latency_ms"].append(kfs_metrics["latency_ms_per_frame"])
 
             # Stage 2A: Score each individual keyframe with P("Yes" | frame, question)
             ranked_indices_per_q = rank_frames_with_yes_no(
-                vlm_bundle=vlm_bundle,
+                decision_bundle=decision_bundle,
                 sampled_video=sampled_video,
                 questions=question_texts,
                 max_top_k=max_top_k,
@@ -620,6 +679,11 @@ def main(
                     )
                     stats[method.name]["acc_by_k"][k].append(acc)
 
+            print(
+                f"  - {method.name:<32}: {len(sampled_video):>3} KFs "
+                f"({time.perf_counter() - t_m:.1f}s)"
+            )
+
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
@@ -634,7 +698,7 @@ def main(
     print("\n" + "=" * table_width)
     print(
         f"VSI-BENCH ({config.upper()}) TWO-STAGE SUMMARY — "
-        f"{len(selected_scenes)} VIDEOS (PER-FRAME YES/NO Top-{top_k_list} -> {VLM_MODEL})"
+        f"{len(selected_scenes)} VIDEOS (DECISION={DECISION_MODEL} Top-{top_k_list} -> {VLM_MODEL})"
     )
     print("=" * table_width)
     print(header)
@@ -667,8 +731,8 @@ def main(
 if __name__ == "__main__":
     main(
         config="debiased",
-        max_videos=5,
+        max_videos=None,
         max_kfs_frames=None,
         top_k_values=(8, 16, 32),
-        yes_no_batch_size=16,
+        yes_no_batch_size=32,
     )

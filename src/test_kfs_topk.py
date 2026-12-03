@@ -1,19 +1,21 @@
-from collections import defaultdict
-from pathlib import Path
+import os
 import re
 import shutil
 import time
-from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
 import zipfile
-
 import cv2
+import torch
+import numpy as np
+
+from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
+from collections import defaultdict
+from pathlib import Path
 from datasets import load_dataset
 from huggingface_hub import hf_hub_download
-import numpy as np
 from PIL import Image
-import torch
+
 from transformers import (
-    AutoModelForCausalLM,  # Kept for commented Qwen2.5-VL reference
+    AutoModelForCausalLM,
     AutoModelForImageTextToText,
     AutoProcessor,
     CLIPModel,
@@ -21,7 +23,6 @@ from transformers import (
     AutoModelForMultimodalLM,
 )
 
-# Import your swappable KFS classes (no __init__.py required)
 from base import UniformSamplingMethod
 from cascade import EgoMotionAndCascadeKFS
 from methods import (
@@ -124,15 +125,16 @@ def perform_kfs(
 
         if frame_idx == 0:
             kfs_method.set_reference(frame_bgr)
-            is_keyframe = True
+            score, is_keyframe = 0.0, True
         else:
-            _, is_keyframe, current_features = kfs_method.evaluate_frame(frame_bgr)
+            score, is_keyframe, current_features = kfs_method.evaluate_frame(frame_bgr)
             if is_keyframe:
                 kfs_method.set_reference(frame_bgr, current_features)
 
         if is_keyframe:
             gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-            sharpness_scores.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
+            sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            sharpness_scores.append(sharpness)
 
             resized_bgr = cv2.resize(
                 frame_bgr, frame_size, interpolation=cv2.INTER_AREA
@@ -142,6 +144,10 @@ def perform_kfs(
                 {
                     "frame": Image.fromarray(frame_rgb),
                     "timestamp": round(frame_idx / fps, 2),
+                    "sharpness": round(sharpness, 1),
+                    "trigger_score": round(float(score), 3),
+                    "motion_label": getattr(kfs_method, "last_motion_label", "N/A"),
+                    "stage_reached": getattr(kfs_method, "last_stage_reached", 0),
                 }
             )
 
@@ -155,6 +161,9 @@ def perform_kfs(
         sampled_video = [sampled_video[i] for i in even_indices]
         sharpness_scores = [sharpness_scores[i] for i in even_indices]
 
+    timestamps = [item["timestamp"] for item in sampled_video]
+    max_gap_sec = float(np.max(np.diff(timestamps))) if len(timestamps) > 1 else 0.0
+
     total_frames = max(1, frame_idx)
     selected_count = len(sampled_video)
     metrics = {
@@ -162,6 +171,7 @@ def perform_kfs(
         "selected_frames": float(selected_count),
         "compression_ratio": selected_count / total_frames,
         "avg_sharpness": float(np.mean(sharpness_scores)) if sharpness_scores else 0.0,
+        "max_gap_sec": max_gap_sec,
         "latency_ms_per_frame": (elapsed_sec * 1000.0) / total_frames,
     }
 
@@ -237,24 +247,32 @@ def encode_keyframes_clip(
 
 
 @torch.no_grad()
+def compute_clip_diversity(image_embeds: torch.Tensor) -> float:
+    """1.0 - mean off-diagonal cosine similarity (higher = more diverse viewpoints)."""
+    n = image_embeds.shape[0]
+    if n <= 1:
+        return 0.0
+    sim = (image_embeds @ image_embeds.T).float().cpu().numpy()
+    off_diag = sim[~np.eye(n, dtype=bool)]
+    return float(1.0 - np.mean(off_diag))
+
+
+@torch.no_grad()
 def rank_frames_for_questions(
     clip_bundle: Dict[str, Any],
     image_embeds: torch.Tensor,
     questions: List[str],
     max_top_k: int,
+    diversity_weight: float = 0.0,
 ) -> List[List[int]]:
     """
-    Vectorized CLIP retrieval: encodes all questions for a scene in one batch,
-    computes cosine similarity against all keyframe embeddings in one matrix
-    multiply, and returns the top-`max_top_k` indices ordered by relevance
-    for each question.
+    Vectorized CLIP retrieval. Always ranks frames (even when num_frames <= max_top_k)
+    so Top-8 and Top-16 never fall back to unranked prefix slicing.
+    Set `diversity_weight > 0` (e.g., 0.25) to penalize redundant visual frames.
     """
     num_frames = image_embeds.shape[0]
     if num_frames == 0:
         return [[] for _ in questions]
-    if num_frames <= max_top_k:
-        base_indices = list(range(num_frames))
-        return [base_indices for _ in questions]
 
     processor = clip_bundle["processor"]
     model = clip_bundle["model"]
@@ -266,10 +284,28 @@ def rank_frames_for_questions(
     text_embeds = _unwrap_clip_features(model.get_text_features(**text_inputs))
     text_embeds = text_embeds / text_embeds.norm(dim=-1, keepdim=True)
 
-    # (num_questions, num_frames) cosine similarity matrix
+    k = min(max_top_k, num_frames)
     scores = text_embeds @ image_embeds.T
-    top_indices = torch.topk(scores, k=max_top_k, dim=-1).indices.cpu().tolist()
-    return top_indices
+
+    if diversity_weight <= 0.0:
+        return torch.topk(scores, k=k, dim=-1).indices.cpu().tolist()
+
+    rel_np = scores.float().cpu().numpy()
+    sim_np = (image_embeds @ image_embeds.T).float().cpu().numpy()
+    ranked = []
+    for q_i in range(len(questions)):
+        rel = rel_np[q_i]
+        selected = []
+        max_sim = np.zeros(num_frames, dtype=np.float32)
+        for _ in range(k):
+            mmr = rel - diversity_weight * max_sim
+            if selected:
+                mmr[selected] = -1e9
+            best = int(np.argmax(mmr))
+            selected.append(best)
+            max_sim = np.maximum(max_sim, sim_np[best])
+        ranked.append(selected)
+    return ranked
 
 
 def load_small_vlm(
@@ -523,7 +559,7 @@ def main(
     max_kfs_frames: Optional[int] = None,
     top_k_values: Sequence[int] = (8, 16, 32),
     clip_batch_size: int = 32,
-    video_cache_dir: str = "./vsi_videos",
+    video_cache_dir: str = os.environ.get("VSI_CACHE_DIR", "./vsi_videos"),
 ) -> None:
     """
     Evaluates all swappable KFS methods on VSI-Bench (up to `max_videos`) using:
@@ -581,6 +617,8 @@ def main(
             "selected_frames": [],
             "compression_ratio": [],
             "avg_sharpness": [],
+            "max_gap_sec": [],
+            "diversity": [],
             "latency_ms": [],
         }
     )
@@ -611,35 +649,43 @@ def main(
                 kfs_metrics["compression_ratio"]
             )
             stats[method.name]["avg_sharpness"].append(kfs_metrics["avg_sharpness"])
+            stats[method.name]["max_gap_sec"].append(kfs_metrics["max_gap_sec"])
             stats[method.name]["latency_ms"].append(kfs_metrics["latency_ms_per_frame"])
 
-            # continue
-
-            # Pre-encode keyframes and rank top-`max_top_k` frames for all scene questions at once
             image_embeds = encode_keyframes_clip(
                 clip_bundle=clip_bundle,
                 sampled_video=sampled_video,
                 batch_size=clip_batch_size,
             )
+            stats[method.name]["diversity"].append(compute_clip_diversity(image_embeds))
+
             ranked_indices_per_q = rank_frames_for_questions(
                 clip_bundle=clip_bundle,
                 image_embeds=image_embeds,
                 questions=question_texts,
                 max_top_k=max_top_k,
+                diversity_weight=0.0,  # Set e.g. 0.25 for MMR diversity
             )
 
-            # Stage 2: Slice top-K frames per question (sorted chronologically) and query SmolVLM2
+            # Stage 2: Slice top-K frames per question (sorted chronologically) with subset cache
+            vlm_cache = {}
             for k in top_k_list:
                 for q, ranked_indices in zip(scene_questions, ranked_indices_per_q):
-                    chosen_indices = sorted(ranked_indices[:k])
-                    top_frames = [sampled_video[i] for i in chosen_indices]
+                    chosen_indices = tuple(sorted(ranked_indices[:k]))
+                    cache_key = (q["id"], chosen_indices)
 
-                    vlm_answer = ask_vlm(
-                        vlm_bundle=vlm_bundle,
-                        keyframes=top_frames,
-                        question=q["question"],
-                        options=q["options"],
-                    )
+                    if cache_key in vlm_cache:
+                        vlm_answer = vlm_cache[cache_key]
+                    else:
+                        top_frames = [sampled_video[i] for i in chosen_indices]
+                        vlm_answer = ask_vlm(
+                            vlm_bundle=vlm_bundle,
+                            keyframes=top_frames,
+                            question=q["question"],
+                            options=q["options"],
+                        )
+                        vlm_cache[cache_key] = vlm_answer
+
                     acc = evaluate_accuracy(
                         prediction=vlm_answer,
                         ground_truth=q["ground_truth"],
@@ -690,6 +736,42 @@ def main(
             f"{method.name:<32} | {avg_kfs:>7.1f} | {keep_pct:>5.1f}% | "
             f"{sharp:>9.1f} | {lat_ms:>8.2f} | {k_row}"
         )
+
+    # 6. Print Pearson correlation between Stage 1 metrics and Top-K VQA accuracy
+    metric_series = {
+        "Avg KFs": [
+            float(np.mean(stats[m.name]["selected_frames"])) for m in kfs_methods
+        ],
+        "Keep %": [
+            float(np.mean(stats[m.name]["compression_ratio"])) * 100.0
+            for m in kfs_methods
+        ],
+        "Sharpness": [
+            float(np.mean(stats[m.name]["avg_sharpness"])) for m in kfs_methods
+        ],
+        "Max Gap (s)": [
+            float(np.mean(stats[m.name]["max_gap_sec"])) for m in kfs_methods
+        ],
+        "Diversity": [float(np.mean(stats[m.name]["diversity"])) for m in kfs_methods],
+    }
+    acc_series = {
+        k: [float(np.mean(stats[m.name]["acc_by_k"][k])) * 100.0 for m in kfs_methods]
+        for k in top_k_list
+    }
+
+    print("\n" + "-" * table_width)
+    print("STAGE 1 METRIC vs. VQA ACCURACY CORRELATION (PEARSON r)")
+    print("-" * table_width)
+    for m_name, m_vals in metric_series.items():
+        corr_cells = []
+        for k in top_k_list:
+            a_vals = acc_series[k]
+            if len(m_vals) < 2 or np.std(m_vals) < 1e-9 or np.std(a_vals) < 1e-9:
+                r = 0.0
+            else:
+                r = float(np.corrcoef(m_vals, a_vals)[0, 1])
+            corr_cells.append(f"Top-{k}: {r:+.3f}")
+        print(f"{m_name:<16} | " + " | ".join(corr_cells))
 
 
 if __name__ == "__main__":
