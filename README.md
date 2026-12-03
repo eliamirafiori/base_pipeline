@@ -24,6 +24,10 @@ export HF_HOME="$CACHE_ROOT/hf_cache"
 export UV_CACHE_DIR="$CACHE_ROOT/uv_cache"
 export VSI_CACHE_DIR="$CACHE_ROOT/vsi_videos"
 
+### TEST KFS
+
+nohup uv run python -u src/test_kfs.py > results/test_date.log 2>&1 &
+
 #### TEST VLM KFS
 
 uv run python test_vlm_kfs.py \
@@ -32,7 +36,6 @@ uv run python test_vlm_kfs.py \
   --stage2-selector clip_topk \
   --max-videos 5 \
   --top-k 8 16 32
-
 
 ## ENVIRONMENT
 
@@ -104,3 +107,16 @@ Method: Stacked Cascade + EgoMotion      | Avg Frames: 47.6 | Overall Accuracy: 
 | --------------------------- | ------- | ------ | --------- | -------- | --------- | ---------- | ---------- |
 | Uniform Baseline (step=30)  | 134.2   | 3.3%   | 216.4     | 0.41     | 32.67%    | 31.28%     | 34.19%     |
 | Stacked Cascade + EgoMotion | 90.2    | 2.4%   | 205.6     | 1.72     | 21.16%    | 28.60%     | 32.09%     |
+
+### VSI-BENCH (DEBIASED) TWO-STAGE SUMMARY — 274 VIDEOS (CLIP Top-[8, 16, 32] -> Qwen/Qwen3-VL-4B-Instruct)
+
+| KFS Method                     | Avg KFs | Keep % | Sharpness | ms/frame | Top-8 Acc | Top-16 Acc | Top-32 Acc |
+| ------------------------------ | ------- | ------ | --------- | -------- | --------- | ---------- | ---------- |
+| Uniform Baseline (step=30)     | 93.2    | 3.4%   | 165.4     | 0.34     | 43.53%    | 47.30%     | 51.35%     |
+| Fourier (Freq Domain)          | 58.8    | 2.2%   | 150.5     | 3.23     | 42.86%    | 47.17%     | 49.14%     |
+| Pixel/Intensity (Smoothed SAD) | 29.2    | 1.1%   | 170.0     | 0.89     | 40.97%    | 42.77%     | 44.83%     |
+| Spatial HSV Histogram          | 46.0    | 1.7%   | 136.8     | 1.11     | 43.73%    | 47.21%     | 49.30%     |
+| Local Descriptors (ORB)        | 126.0   | 5.1%   | 130.8     | 3.82     | 42.54%    | 47.36%     | 50.62%     |
+| Optical Flow (Sparse LK)       | 199.8   | 7.6%   | 130.6     | 2.35     | 43.02%    | 47.03%     | 50.95%     |
+| Optical Flow (Dense Farneback) | 48.9    | 1.8%   | 151.5     | 4.08     | 44.42%    | 49.59%     | 52.35%     |
+| Stacked Cascade + EgoMotion    | 52.2    | 1.9%   | 167.4     | 1.30     | 44.87%    | 48.23%     | 51.66%     |
