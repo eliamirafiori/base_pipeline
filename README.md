@@ -24,13 +24,15 @@ export HF_HOME="$CACHE_ROOT/hf_cache"
 export UV_CACHE_DIR="$CACHE_ROOT/uv_cache"
 export VSI_CACHE_DIR="$CACHE_ROOT/vsi_videos"
 
-### TEST KFS
+### TEST KFS + TOP-K
 
-nohup uv run python -u src/test_kfs.py > results/test_date.log 2>&1 &
+nohup uv run python -u src/test_kfs_topk.py > results/test_topk_$(date +%Y%m%d).log 2>&1 &
 
-#### TEST VLM KFS
+#### TEST KFS + JEV
 
-uv run python test_vlm_kfs.py \
+nohup uv run python -u src/test_kfs_jev.py > results/test_jev_$(date +%Y%m%d).log 2>&1 &
+
+uv run python src/test_vlm_kfs.py \
   --config debiased \
   --vlm-model qwen2.5-vl-7b \
   --stage2-selector clip_topk \
@@ -88,6 +90,8 @@ Method: Stacked Cascade + EgoMotion      | Avg Frames: 47.6 | Overall Accuracy: 
 | Optical Flow (Dense Farneback) | 299.8   | 8.2%   | 185.0     | 4.26     | 21.05%    | 23.26%     | 23.95%     |
 | Stacked Cascade + EgoMotion    | 90.2    | 2.4%   | 205.6     | 1.97     | 22.56%    | 21.98%     | 17.91%     |
 
+## KFS + TOP-K
+
 ### VSI-BENCH (DEBIASED) TWO-STAGE SUMMARY — 5 VIDEOS (CLIP Top-[8, 16, 32] -> Qwen2.5-VL-7B-Instruct)
 
 | KFS Method                     | Avg KFs | Keep % | Sharpness | ms/frame | Top-8 Acc | Top-16 Acc | Top-32 Acc |
@@ -120,3 +124,18 @@ Method: Stacked Cascade + EgoMotion      | Avg Frames: 47.6 | Overall Accuracy: 
 | Optical Flow (Sparse LK)       | 199.8   | 7.6%   | 130.6     | 2.35     | 43.02%    | 47.03%     | 50.95%     |
 | Optical Flow (Dense Farneback) | 48.9    | 1.8%   | 151.5     | 4.08     | 44.42%    | 49.59%     | 52.35%     |
 | Stacked Cascade + EgoMotion    | 52.2    | 1.9%   | 167.4     | 1.30     | 44.87%    | 48.23%     | 51.66%     |
+
+## KFS + JEV
+
+### VSI-BENCH (DEBIASED) TWO-STAGE SUMMARY — 5 VIDEOS (PER-FRAME YES/NO Top-[8, 16, 32] -> Qwen/Qwen3-VL-4B-Instruct)
+
+| KFS Method                     | Avg KFs | Keep % | Sharpness | ms/frame | Top-8 Acc | Top-16 Acc | Top-32 Acc |
+| ------------------------------ | ------- | ------ | --------- | -------- | --------- | ---------- | ---------- |
+| Uniform Baseline (step=30)     | 134.2   | 3.3%   | 216.4     | 0.36     | 46.51%    | 58.02%     | 66.16%     |
+| Fourier (Freq Domain)          | 108.2   | 3.2%   | 173.0     | 3.20     | 55.12%    | 61.05%     | 65.12%     |
+| Pixel/Intensity (Smoothed SAD) | 95.6    | 2.7%   | 194.0     | 0.96     | 55.23%    | 58.60%     | 59.19%     |
+| Spatial HSV Histogram          | 85.2    | 2.6%   | 161.4     | 1.14     | 48.95%    | 46.16%     | 58.72%     |
+| Local Descriptors (ORB)        | 176.2   | 5.2%   | 173.8     | 3.84     | 50.58%    | 58.02%     | 61.86%     |
+| Optical Flow (Sparse LK)       | 356.2   | 10.3%  | 174.0     | 2.15     | 49.65%    | 54.42%     | 60.58%     |
+| Optical Flow (Dense Farneback) | 92.2    | 2.5%   | 187.9     | 4.21     | 51.98%    | 60.70%     | 65.47%     |
+| Stacked Cascade + EgoMotion    | 90.2    | 2.4%   | 205.6     | 1.68     | 50.12%    | 60.93%     | 66.16%     |
