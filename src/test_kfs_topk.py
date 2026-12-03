@@ -592,7 +592,7 @@ def main(
 
     # 3. Define the swappable KFS methods to benchmark (including Uniform baseline)
     kfs_methods = [
-        UniformSamplingMethod(step=30),
+        UniformSamplingMethod(step=60),
         FourierMethod(threshold=0.55, blur_thresh=15.0),
         PixelIntensityMethod(threshold=70.0),
         ColorHistogramMethod(threshold=0.70, grid_size=(2, 2)),
@@ -664,7 +664,7 @@ def main(
                 image_embeds=image_embeds,
                 questions=question_texts,
                 max_top_k=max_top_k,
-                diversity_weight=0.0,  # Set e.g. 0.25 for MMR diversity
+                diversity_weight=0.25,  # Set e.g. 0.25 for MMR diversity
             )
 
             # Stage 2: Slice top-K frames per question (sorted chronologically) with subset cache
