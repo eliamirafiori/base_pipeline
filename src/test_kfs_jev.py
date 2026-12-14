@@ -1,14 +1,12 @@
+import argparse
 from collections import defaultdict
+import json
 import os
 from pathlib import Path
 import re
-import shutil
 import time
-import zipfile
 
 import cv2
-from datasets import load_dataset
-from huggingface_hub import hf_hub_download
 import numpy as np
 from PIL import Image
 import torch
@@ -18,9 +16,9 @@ from transformers import (
     AutoProcessor,
 )
 
-# Import your swappable KFS classes (no __init__.py required)
 from base import UniformSamplingMethod
 from cascade import EgoMotionAndCascadeKFS
+from datasets_kfs import evaluate_record, iter_video_frames, load_benchmark
 from methods import (
     ColorHistogramMethod,
     FarnebackOpticalFlowMethod,
@@ -33,82 +31,21 @@ from methods import (
 
 
 # =====================================================================
-# 1. LOAD VSI-BENCH DATASET
+# 1. STAGE 1: QUESTION-AGNOSTIC KEYFRAME SELECTION
 # =====================================================================
-def load_vsi_bench(config="debiased", split="test"):
-    """Loads VSI-Bench annotations from Hugging Face."""
-    repo_id = "nyu-visionx/VSI-Bench"
-    config_files = {
-        "debiased": "test_debiased.parquet",
-        "unbiased": "test_debiased.parquet",
-        "pruned": "test_pruned.parquet",
-        "full": "test.jsonl",
-    }
-
-    if config not in config_files:
-        raise ValueError(
-            f"Unknown config '{config}'. Choose from: {list(config_files.keys())}"
-        )
-
-    filename = config_files[config]
-    local_file = hf_hub_download(
-        repo_id=repo_id, repo_type="dataset", filename=filename
-    )
-
-    builder = "parquet" if filename.endswith(".parquet") else "json"
-    dataset = load_dataset(builder, data_files={split: local_file}, split=split)
-
-    records = []
-    for row in dataset:
-        options = row.get("options")
-        records.append(
-            {
-                "id": int(row["id"]),
-                "dataset": str(row["dataset"]),
-                "scene_name": str(row["scene_name"]),
-                "question_type": str(row.get("question_type", "unknown")),
-                "question": str(row["question"]),
-                "options": list(options) if options else None,
-                "ground_truth": str(row["ground_truth"]).strip(),
-            }
-        )
-
-    return records
-
-
-# =====================================================================
-# 2. KEYFRAME SELECTION (SWAPPABLE KFS METHOD + EXPLAINABILITY METRICS)
-# =====================================================================
-def perform_kfs(
-    video_path,
-    kfs_method,
-    max_frames=None,
-    frame_size=(384, 288),
-):
+def perform_kfs(video_source, kfs_method, max_frames=None, frame_size=(384, 288)):
     """
-    Runs any swappable `kfs_method` on `video_path` without seeing the question.
-
-    Returns:
-        sampled_video: List of dicts with frame, timestamp, sharpness, and Stage 1
-                       explainability metadata (trigger_score, motion_label, stage_reached).
-        metrics:       Intrinsic KFS stats dict.
+    Runs any swappable `kfs_method` on `video_source` without seeing the question.
+    Works with .mp4 files, OpenEQA image folders, and lists of PIL images.
     """
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise FileNotFoundError(f"Cannot open video file: {video_path}")
-
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-
     sampled_video = []
     sharpness_scores = []
-    frame_idx = 0
+    total_frames = 0
 
     t_start = time.perf_counter()
 
-    while True:
-        ret, frame_bgr = cap.read()
-        if not ret:
-            break
+    for frame_idx, timestamp, frame_bgr in iter_video_frames(video_source):
+        total_frames += 1
 
         if frame_idx == 0:
             kfs_method.set_reference(frame_bgr)
@@ -131,7 +68,7 @@ def perform_kfs(
                 {
                     "frame": Image.fromarray(frame_rgb),
                     "frame_idx": frame_idx,
-                    "timestamp": round(frame_idx / fps, 2),
+                    "timestamp": timestamp,
                     "sharpness": round(sharpness, 1),
                     "trigger_score": round(float(score), 3),
                     "motion_label": getattr(kfs_method, "last_motion_label", "N/A"),
@@ -139,10 +76,7 @@ def perform_kfs(
                 }
             )
 
-        frame_idx += 1
-
     elapsed_sec = time.perf_counter() - t_start
-    cap.release()
 
     if max_frames is not None and len(sampled_video) > max_frames:
         even_indices = np.linspace(0, len(sampled_video) - 1, max_frames, dtype=int)
@@ -152,29 +86,28 @@ def perform_kfs(
     timestamps = [item["timestamp"] for item in sampled_video]
     max_gap_sec = float(np.max(np.diff(timestamps))) if len(timestamps) > 1 else 0.0
 
-    total_frames = max(1, frame_idx)
+    denom_frames = max(1, total_frames)
     selected_count = len(sampled_video)
     metrics = {
-        "total_frames": float(total_frames),
+        "total_frames": float(denom_frames),
         "selected_frames": float(selected_count),
-        "compression_ratio": selected_count / total_frames,
+        "compression_ratio": selected_count / denom_frames,
         "avg_sharpness": float(np.mean(sharpness_scores)) if sharpness_scores else 0.0,
         "max_gap_sec": max_gap_sec,
-        "latency_ms_per_frame": (elapsed_sec * 1000.0) / total_frames,
+        "latency_ms_per_frame": (elapsed_sec * 1000.0) / denom_frames,
     }
 
     return sampled_video, metrics
 
 
 # =====================================================================
-# 3. LOAD VLM (SUPPORTS SEPARATE DECISION MODEL AND ANSWER VLM)
+# 2. VLM LOADER (SUPPORTS SEPARATE DECISION MODEL AND ANSWER VLM)
 # =====================================================================
 def load_vlm(model_id="Qwen/Qwen3-VL-4B-Instruct"):
     """Loads a VLM used either as the Stage 2 Decision scorer or VQA model."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
 
-    # Use "eager" on older GPUs (e.g. Maxwell GTX 980 Ti) and "sdpa" on Ampere+
     is_ampere_plus = (
         torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
     )
@@ -240,6 +173,9 @@ def _get_yes_no_token_ids(tokenizer):
     return sorted(yes_ids), sorted(no_ids)
 
 
+# =====================================================================
+# 3. STAGE 2A: FAST BATCHED PER-FRAME YES/NO LOGIT DECISION SCORER
+# =====================================================================
 @torch.no_grad()
 def rank_frames_with_yes_no(
     decision_bundle,
@@ -252,15 +188,10 @@ def rank_frames_with_yes_no(
     score_max_pixels=96 * 28 * 28,
 ):
     """
-    Fast batched Per-Frame Yes/No logit selector:
-      - Always ranks frames (fixes prefix-slicing bug when num_frames <= max_top_k).
-      - Temporarily reduces image processor pixel bounds during Yes/No scoring so
-        small frames aren't upscaled back to 256+ visual tokens.
-      - Batches all (question, frame) pairs in a scene together.
-
-    Returns:
-        ranked_indices: List[List[int]] of top-`min(max_top_k, num_frames)` frame indices.
-        score_matrix:   np.ndarray of shape (num_questions, num_frames) with P("Yes").
+    Scores each individual keyframe by P("Yes" | frame, question) via a single
+    forward pass over flattened (question, frame) pairs:
+      - Always ranks frames (fixes prefix-slice bug when num_frames <= max_top_k).
+      - Temporarily reduces visual token bounds during scoring, then restores.
     """
     num_frames = len(sampled_video)
     if num_frames == 0 or not questions:
@@ -274,8 +205,6 @@ def rank_frames_with_yes_no(
     dtype = decision_bundle["dtype"]
 
     yes_ids, no_ids = _get_yes_no_token_ids(processor.tokenizer)
-
-    # Resize frames once per video for fast batched relevance scoring
     small_frames = [
         item["frame"].resize(score_size, Image.BILINEAR) for item in sampled_video
     ]
@@ -297,7 +226,6 @@ def rank_frames_with_yes_no(
         img_proc.size["shortest_edge"] = score_min_pixels
         img_proc.size["longest_edge"] = score_max_pixels
 
-    # Ensure left-padding so logits[:, -1] is always the last prompt token
     orig_padding_side = getattr(processor.tokenizer, "padding_side", "right")
     processor.tokenizer.padding_side = "left"
 
@@ -351,7 +279,6 @@ def rank_frames_with_yes_no(
                 for k, v in inputs.items()
             }
 
-            # Single forward pass -> read next-token Yes vs No probability
             next_logits = model(**inputs).logits[:, -1, :].float()
             yes_logit = torch.logsumexp(next_logits[:, yes_ids], dim=-1)
             no_logit = torch.logsumexp(next_logits[:, no_ids], dim=-1)
@@ -378,19 +305,19 @@ def rank_frames_with_yes_no(
             img_proc.size = orig_size
 
 
+# =====================================================================
+# 4. STAGE 2B: MULTI-FRAME VQA INFERENCE
+# =====================================================================
 @torch.no_grad()
-def ask_vlm(vlm_bundle, keyframes, question, options=None):
-    """
-    Passes chronological keyframes natively to the VLM via chat-template
-    <image> placeholders and returns only the newly generated answer string.
-    """
+def ask_vlm(vlm_bundle, keyframes, question, options=None, task_type="mc"):
+    """Queries the answer VLM on chronologically ordered keyframes."""
     if not keyframes:
         return ""
 
     frames = [item["frame"] for item in keyframes]
     timestamps = ", ".join(f"{item['timestamp']}s" for item in keyframes)
 
-    if options:
+    if task_type == "mc" and options:
         choices_str = " ".join(options)
         query_text = (
             f"Chronological video frames at timestamps [{timestamps}].\n"
@@ -398,12 +325,21 @@ def ask_vlm(vlm_bundle, keyframes, question, options=None):
             f"Options: {choices_str}\n"
             "Reply with only the option letter (A, B, C, or D)."
         )
-    else:
+        max_tokens = 12
+    elif task_type == "numerical":
         query_text = (
             f"Chronological video frames at timestamps [{timestamps}].\n"
             f"Question: {question}\n"
             "Reply with only a single number."
         )
+        max_tokens = 12
+    else:
+        query_text = (
+            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"Question: {question}\n"
+            "Reply concisely in one short phrase or sentence."
+        )
+        max_tokens = 32
 
     content = [{"type": "image"} for _ in frames]
     content.append({"type": "text", "text": query_text})
@@ -426,167 +362,22 @@ def ask_vlm(vlm_bundle, keyframes, question, options=None):
     }
 
     prompt_len = inputs["input_ids"].shape[1]
-    output_ids = model.generate(**inputs, max_new_tokens=12, do_sample=False)
+    output_ids = model.generate(**inputs, max_new_tokens=max_tokens, do_sample=False)
     return processor.decode(
         output_ids[0, prompt_len:], skip_special_tokens=True
     ).strip()
 
 
 # =====================================================================
-# 4. ACCURACY EVALUATION AGAINST GROUND TRUTH
-# =====================================================================
-def _score_multiple_choice(prediction, ground_truth, options):
-    """Scores multiple-choice questions (1.0 if correct, 0.0 otherwise)."""
-    letter_match = re.search(r"\b([a-d])\b", prediction)
-    if letter_match and letter_match.group(1) == ground_truth:
-        return 1.0
-
-    for option in options:
-        opt_lower = option.lower().strip()
-        is_gt_option = opt_lower.startswith(f"{ground_truth}.") or opt_lower.startswith(
-            f"({ground_truth})"
-        )
-        if is_gt_option:
-            option_body = re.sub(r"^\(?[a-d]\)?\.?\s*", "", opt_lower)
-            if option_body and option_body in prediction:
-                return 1.0
-
-    return 1.0 if prediction == ground_truth else 0.0
-
-
-def _score_numerical_mra(prediction, ground_truth):
-    """Scores numerical questions using VSI-Bench Mean Relative Accuracy (MRA)."""
-    pred_match = re.search(r"[-+]?\d*\.?\d+", prediction)
-    gt_match = re.search(r"[-+]?\d*\.?\d+", ground_truth)
-
-    if not pred_match or not gt_match:
-        return 1.0 if prediction == ground_truth else 0.0
-
-    pred_val = float(pred_match.group(0))
-    gt_val = float(gt_match.group(0))
-
-    if gt_val == 0.0:
-        return 1.0 if pred_val == 0.0 else 0.0
-
-    relative_error = abs(pred_val - gt_val) / abs(gt_val)
-    thresholds = np.linspace(0.50, 0.95, 10)
-    passed = [1.0 if relative_error < (1.0 - t) else 0.0 for t in thresholds]
-    return float(np.mean(passed))
-
-
-def evaluate_accuracy(prediction, ground_truth, options=None):
-    """Compares the VLM's answer against the VSI-Bench ground truth."""
-    pred_clean = prediction.strip().lower()
-    gt_clean = ground_truth.strip().lower()
-
-    if options:
-        return _score_multiple_choice(pred_clean, gt_clean, options)
-    return _score_numerical_mra(pred_clean, gt_clean)
-
-
-# =====================================================================
-# 5. VIDEO STREAMING FROM HUGGING FACE ARCHIVES
-# =====================================================================
-def iter_vsi_videos(target_scenes=None, cache_dir="./vsi_videos", cleanup=True):
-    """
-    Streams VSI-Bench videos one dataset archive at a time (`arkitscenes.zip`,
-    `scannet.zip`, `scannetpp.zip`), yielding `(scene_name, local_mp4_path)`.
-    """
-    repo_id = "nyu-visionx/VSI-Bench"
-    archives = ("arkitscenes.zip", "scannet.zip", "scannetpp.zip")
-    remaining = set(target_scenes) if target_scenes is not None else None
-
-    base_dir = Path(cache_dir)
-    base_dir.mkdir(parents=True, exist_ok=True)
-
-    for zip_name in archives:
-        if remaining is not None and len(remaining) == 0:
-            break
-
-        print(f"\n[Storage] Downloading {zip_name}...")
-        local_zip = hf_hub_download(
-            repo_id=repo_id,
-            repo_type="dataset",
-            filename=zip_name,
-            local_dir=str(base_dir / "zips"),
-        )
-
-        extract_dir = base_dir / Path(zip_name).stem
-        extract_dir.mkdir(parents=True, exist_ok=True)
-
-        try:
-            with zipfile.ZipFile(local_zip, "r") as zf:
-                for member in sorted(zf.namelist()):
-                    if not member.endswith(".mp4"):
-                        continue
-
-                    scene_name = Path(member).stem
-                    if remaining is not None and scene_name not in remaining:
-                        continue
-
-                    extracted_path = zf.extract(member, path=extract_dir)
-                    if remaining is not None:
-                        remaining.remove(scene_name)
-
-                    yield scene_name, extracted_path
-        finally:
-            if cleanup:
-                print(f"[Storage] Removing temporary files for {zip_name}...")
-                shutil.rmtree(extract_dir, ignore_errors=True)
-                Path(local_zip).unlink(missing_ok=True)
-
-
-# =====================================================================
-# 6. MAIN TWO-STAGE EVALUATION PIPELINE (STAGE 1 KFS + PER-FRAME YES/NO)
+# 5. MAIN TWO-STAGE EVALUATION PIPELINE (STAGE 1 KFS + JEV YES/NO)
 # =====================================================================
 def _slugify(text):
     return re.sub(r"[^a-zA-Z0-9]+", "_", text).strip("_").lower()
 
 
-def main(
-    config="debiased",
-    max_videos=None,
-    max_kfs_frames=None,
-    top_k_values=(8, 16, 32),
-    yes_no_batch_size=32,
-    video_cache_dir=os.environ.get("VSI_CACHE_DIR", "./vsi_videos"),
-    save_scores_dir="results/jev_scores",
-):
-    """
-    Evaluates all swappable KFS methods on VSI-Bench using:
-      Stage 1: Question-agnostic KFS extraction + intrinsic quality metrics
-      Stage 2: Per-frame VLM Yes/No logit ranking + Top-K VLM VQA
-    """
-    top_k_list = sorted(set(top_k_values))
-    max_top_k = max(top_k_list)
-
-    # 1. Load VSI-Bench questions and group them by scene
-    vsi_questions = load_vsi_bench(config=config, split="test")
-    questions_by_scene = defaultdict(list)
-    for q in vsi_questions:
-        questions_by_scene[q["scene_name"]].append(q)
-
-    all_scenes = sorted(questions_by_scene.keys())
-    selected_scenes = set(all_scenes[:max_videos] if max_videos else all_scenes)
-    total_q = sum(len(questions_by_scene[s]) for s in selected_scenes)
-
-    print(
-        f"Loaded VSI-Bench ({config}): {total_q} questions across "
-        f"{len(selected_scenes)} videos."
-    )
-
-    # Swap DECISION_MODEL independently (e.g. "Qwen/Qwen3-VL-2B-Instruct", "Qwen/Qwen3.5-2B", "HuggingFaceTB/SmolVLM2-2.2B-Instruct")
-    DECISION_MODEL = "Qwen/Qwen3-VL-4B-Instruct"
-    VLM_MODEL = "Qwen/Qwen3-VL-4B-Instruct"
-
-    # 2. Load Decision VLM and Answer VLM (reuses weights when both use the same model)
-    vlm_bundle = load_vlm(VLM_MODEL)
-    decision_bundle = (
-        vlm_bundle if DECISION_MODEL == VLM_MODEL else load_vlm(DECISION_MODEL)
-    )
-
-    # 3. Define the swappable KFS methods to benchmark (including Uniform baseline)
-    kfs_methods = [
+def build_kfs_methods():
+    """Returns the list of swappable Stage 1 KFS methods to benchmark."""
+    return [
         UniformSamplingMethod(step=30),
         FourierMethod(threshold=0.55, blur_thresh=15.0),
         PixelIntensityMethod(threshold=70.0),
@@ -597,18 +388,66 @@ def main(
         ),
         FarnebackOpticalFlowMethod(threshold=65.0, grid_size=(160, 120)),
         EgoMotionAndCascadeKFS(
-            flow_trigger_thresh=45,
-            static_sad_thresh=20,
-            blur_thresh=15.0,
-            orb_thresh=0.90,
+            min_pixel_diff=20.0,
+            min_flow_disp=45.0,
+            min_sharpness=15.0,
+            min_scene_change=0.90,
+            max_gap_frames=60,
         ),
         # QuaternionFourierFusionMethod(threshold=0.52, blur_thresh=15.0, adaptive=True),
     ]
 
-    # 4. Stream through VSI-Bench scenes and evaluate every KFS method
+
+def main(
+    dataset_name="vsi",
+    dataset_kwargs=None,
+    decision_model="Qwen/Qwen3-VL-4B-Instruct",
+    vlm_model="Qwen/Qwen3-VL-4B-Instruct",
+    max_videos=None,
+    max_kfs_frames=None,
+    top_k_values=(8, 16, 32),
+    yes_no_batch_size=32,
+    save_scores_dir="results/jev_scores",
+    save_json_path=None,
+):
+    top_k_list = sorted(set(top_k_values))
+    max_top_k = max(top_k_list)
+
+    # 1. Load dataset records & scene video streamer
+    records, iter_videos = load_benchmark(dataset_name, **(dataset_kwargs or {}))
+    questions_by_scene = defaultdict(list)
+    for q in records:
+        questions_by_scene[q["scene_name"]].append(q)
+
+    all_scenes = sorted(questions_by_scene.keys())
+    selected_scenes = set(all_scenes[:max_videos] if max_videos else all_scenes)
+    total_q = sum(len(questions_by_scene[s]) for s in selected_scenes)
+    needs_vlm = any(
+        q["task_type"] != "temporal_grounding"
+        for s in selected_scenes
+        for q in questions_by_scene[s]
+    )
+
+    print(
+        f"Loaded {dataset_name.upper()}: {total_q} questions across "
+        f"{len(selected_scenes)} videos (decision={decision_model})."
+    )
+
+    # 2. Load Decision VLM and Answer VLM (reuses weights when both use the same model)
+    decision_bundle = load_vlm(decision_model)
+    if not needs_vlm:
+        vlm_bundle = None
+    elif decision_model == vlm_model:
+        vlm_bundle = decision_bundle
+    else:
+        vlm_bundle = load_vlm(vlm_model)
+
+    kfs_methods = build_kfs_methods()
+
     stats = defaultdict(
         lambda: {
             "acc_by_k": defaultdict(list),
+            "acc_by_type_k": defaultdict(lambda: defaultdict(list)),
             "selected_frames": [],
             "compression_ratio": [],
             "avg_sharpness": [],
@@ -616,11 +455,11 @@ def main(
             "latency_ms": [],
         }
     )
+    json_logs = []
 
-    for vid_idx, (scene_name, video_path) in enumerate(
-        iter_vsi_videos(
-            target_scenes=selected_scenes, cache_dir=video_cache_dir, cleanup=False
-        ),
+    # 3. Stream through scenes and benchmark every KFS method
+    for vid_idx, (scene_name, video_source) in enumerate(
+        iter_videos(target_scenes=selected_scenes),
         start=1,
     ):
         scene_questions = questions_by_scene[scene_name]
@@ -633,9 +472,9 @@ def main(
         for method in kfs_methods:
             t_m = time.perf_counter()
 
-            # Stage 1: Extract keyframes once per video (question-agnostic)
+            # Stage 1: Question-agnostic KFS
             sampled_video, kfs_metrics = perform_kfs(
-                video_path=video_path,
+                video_source=video_source,
                 kfs_method=method,
                 max_frames=max_kfs_frames,
             )
@@ -648,7 +487,7 @@ def main(
             stats[method.name]["max_gap_sec"].append(kfs_metrics["max_gap_sec"])
             stats[method.name]["latency_ms"].append(kfs_metrics["latency_ms_per_frame"])
 
-            # Stage 2A: Score each individual keyframe with P("Yes" | frame, question)
+            # Stage 2A: Score each keyframe with P("Yes" | frame, question)
             ranked_indices_per_q, score_matrix = rank_frames_with_yes_no(
                 decision_bundle=decision_bundle,
                 sampled_video=sampled_video,
@@ -657,16 +496,14 @@ def main(
                 batch_size=yes_no_batch_size,
             )
 
-            # Save Yes/No scores + Stage 1 frame metadata for Path 3 learnable KFS training
+            # Save Yes/No scores + Stage 1 frame metadata for learnable KFS training
             if save_scores_dir and len(sampled_video) > 0:
-                out_dir = Path(save_scores_dir) / _slugify(method.name)
+                out_dir = Path(save_scores_dir) / dataset_name / _slugify(method.name)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 np.savez_compressed(
-                    out_dir / f"{scene_name}.npz",
+                    out_dir / f"{_slugify(scene_name)}.npz",
                     scores=score_matrix,
-                    question_ids=np.array(
-                        [q["id"] for q in scene_questions], dtype=np.int64
-                    ),
+                    question_ids=np.array([str(q["id"]) for q in scene_questions]),
                     frame_indices=np.array(
                         [f["frame_idx"] for f in sampled_video], dtype=np.int32
                     ),
@@ -682,31 +519,71 @@ def main(
                     motion_labels=np.array([f["motion_label"] for f in sampled_video]),
                 )
 
-            # Stage 2B: Slice top-K frames per question (sorted chronologically) and query VLM
+            # Stage 2B: Evaluate Top-K budgets with subset caching
             vlm_cache = {}
             for k in top_k_list:
-                for q, ranked_indices in zip(scene_questions, ranked_indices_per_q):
+                for q_i, (q, ranked_indices) in enumerate(
+                    zip(scene_questions, ranked_indices_per_q)
+                ):
                     chosen_indices = tuple(sorted(ranked_indices[:k]))
                     cache_key = (q["id"], chosen_indices)
+                    top_frames = [sampled_video[i] for i in chosen_indices]
 
-                    if cache_key in vlm_cache:
+                    if q["task_type"] == "temporal_grounding":
+                        vlm_answer = ""
+                    elif cache_key in vlm_cache:
                         vlm_answer = vlm_cache[cache_key]
                     else:
-                        top_frames = [sampled_video[i] for i in chosen_indices]
                         vlm_answer = ask_vlm(
                             vlm_bundle=vlm_bundle,
                             keyframes=top_frames,
                             question=q["question"],
                             options=q["options"],
+                            task_type=q["task_type"],
                         )
                         vlm_cache[cache_key] = vlm_answer
 
-                    acc = evaluate_accuracy(
+                    acc = evaluate_record(
+                        record=q,
                         prediction=vlm_answer,
-                        ground_truth=q["ground_truth"],
-                        options=q["options"],
+                        selected_frames=top_frames,
+                        judge_bundle=(
+                            vlm_bundle if q["task_type"] == "open_qa" else None
+                        ),
                     )
                     stats[method.name]["acc_by_k"][k].append(acc)
+                    stats[method.name]["acc_by_type_k"][q["question_type"]][k].append(
+                        acc
+                    )
+
+                    if save_json_path and k == max_top_k:
+                        json_logs.append(
+                            {
+                                "method": method.name,
+                                "scene_name": scene_name,
+                                "question_id": q["id"],
+                                "question_type": q["question_type"],
+                                "question": q["question"],
+                                "ground_truth": q["ground_truth"],
+                                "prediction": vlm_answer,
+                                "acc": round(acc, 4),
+                                "selected_frames": [
+                                    {
+                                        "frame_idx": sampled_video[i]["frame_idx"],
+                                        "timestamp": sampled_video[i]["timestamp"],
+                                        "sharpness": sampled_video[i]["sharpness"],
+                                        "trigger_score": sampled_video[i][
+                                            "trigger_score"
+                                        ],
+                                        "motion_label": sampled_video[i][
+                                            "motion_label"
+                                        ],
+                                        "p_yes": round(float(score_matrix[q_i, i]), 4),
+                                    }
+                                    for i in chosen_indices
+                                ],
+                            }
+                        )
 
             # Explainability trace for the first question on this scene
             if ranked_indices_per_q and ranked_indices_per_q[0]:
@@ -723,7 +600,7 @@ def main(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    # 5. Print comprehensive comparison table (Intrinsic KFS + Per-Top-K VLM Accuracies)
+    # 4. Print main summary table
     k_headers = " | ".join(f"{f'Top-{k} Acc':>10}" for k in top_k_list)
     header = (
         f"{'KFS Method':<32} | {'Avg KFs':>7} | {'Keep %':>6} | "
@@ -733,8 +610,8 @@ def main(
 
     print("\n" + "=" * table_width)
     print(
-        f"VSI-BENCH ({config.upper()}) TWO-STAGE SUMMARY — "
-        f"{len(selected_scenes)} VIDEOS (DECISION={DECISION_MODEL} Top-{top_k_list} -> {VLM_MODEL})"
+        f"{dataset_name.upper()} TWO-STAGE SUMMARY — {len(selected_scenes)} VIDEOS "
+        f"(DECISION={decision_model} Top-{top_k_list} -> {vlm_model if needs_vlm else 'Hit@K'})"
     )
     print("=" * table_width)
     print(header)
@@ -763,7 +640,28 @@ def main(
             f"{sharp:>9.1f} | {lat_ms:>8.2f} | {k_row}"
         )
 
-    # 6. Print Pearson correlation between Stage 1 metrics and Top-K VQA accuracy
+    # 5. Print per-question_type breakdown
+    all_q_types = sorted(
+        {qt for m in kfs_methods for qt in stats[m.name]["acc_by_type_k"].keys()}
+    )
+    if all_q_types:
+        print("\n" + "-" * table_width)
+        print(f"PER-CATEGORY ACCURACY AT TOP-{max_top_k}")
+        print("-" * table_width)
+        qt_header = f"{'KFS Method':<32} | " + " | ".join(
+            f"{qt[:14]:>14}" for qt in all_q_types
+        )
+        print(qt_header)
+        print("-" * len(qt_header))
+        for method in kfs_methods:
+            cells = []
+            for qt in all_q_types:
+                vals = stats[method.name]["acc_by_type_k"][qt][max_top_k]
+                acc_val = float(np.mean(vals)) * 100.0 if vals else 0.0
+                cells.append(f"{acc_val:>13.2f}%")
+            print(f"{method.name:<32} | " + " | ".join(cells))
+
+    # 6. Print Stage 1 metric vs. VQA accuracy Pearson correlation
     metric_series = {
         "Avg KFs": [
             float(np.mean(stats[m.name]["selected_frames"])) for m in kfs_methods
@@ -798,12 +696,82 @@ def main(
             corr_cells.append(f"Top-{k}: {r:+.3f}")
         print(f"{m_name:<16} | " + " | ".join(corr_cells))
 
+    if save_json_path:
+        out_path = Path(save_json_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "w") as f:
+            json.dump(json_logs, f, indent=2)
+        print(f"\n[Log] Saved detailed explainability trace to {out_path}")
+
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Two-Stage KFS + Jev Yes/No Benchmark")
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="vsi",
+        choices=["vsi", "openeqa", "ego4d_nlq"],
+        help="Benchmark dataset to run.",
+    )
+    parser.add_argument(
+        "--config", type=str, default="debiased", help="VSI-Bench split config."
+    )
+    parser.add_argument(
+        "--max-videos", type=int, default=None, help="Limit number of scenes."
+    )
+    parser.add_argument(
+        "--top-k", type=int, nargs="+", default=[8, 16, 32], help="Top-K budgets."
+    )
+    parser.add_argument(
+        "--batch-size", type=int, default=32, help="Yes/No decision batch size."
+    )
+    parser.add_argument(
+        "--decision-model", type=str, default="Qwen/Qwen3-VL-4B-Instruct"
+    )
+    parser.add_argument("--vlm-model", type=str, default="Qwen/Qwen3-VL-4B-Instruct")
+    parser.add_argument(
+        "--openeqa-json", type=str, default=None, help="Path to open-eqa-v0.json."
+    )
+    parser.add_argument(
+        "--openeqa-frames", type=str, default=None, help="Path to OpenEQA frames dir."
+    )
+    parser.add_argument(
+        "--ego4d-json", type=str, default=None, help="Path to nlq_val_v2.json."
+    )
+    parser.add_argument(
+        "--ego4d-clips", type=str, default=None, help="Path to Ego4D clips dir."
+    )
+    parser.add_argument("--save-scores-dir", type=str, default="results/jev_scores")
+    parser.add_argument(
+        "--save-json", type=str, default=None, help="Optional JSON log output path."
+    )
+    args = parser.parse_args()
+
+    if args.dataset == "vsi":
+        ds_kwargs = {
+            "config": args.config,
+            "cache_dir": os.environ.get("VSI_CACHE_DIR", "./vsi_videos"),
+            "cleanup": False,
+        }
+    elif args.dataset == "openeqa":
+        ds_kwargs = {
+            "annotations_path": args.openeqa_json,
+            "frames_dir": args.openeqa_frames,
+        }
+    else:  # ego4d_nlq
+        ds_kwargs = {
+            "annotations_path": args.ego4d_json,
+            "clips_dir": args.ego4d_clips,
+        }
+
     main(
-        config="debiased",
-        max_videos=5,
-        max_kfs_frames=None,
-        top_k_values=(8, 16, 32),
-        yes_no_batch_size=32,
+        dataset_name=args.dataset,
+        dataset_kwargs=ds_kwargs,
+        decision_model=args.decision_model,
+        vlm_model=args.vlm_model,
+        max_videos=args.max_videos,
+        top_k_values=tuple(args.top_k),
+        yes_no_batch_size=args.batch_size,
+        save_scores_dir=args.save_scores_dir,
+        save_json_path=args.save_json,
     )

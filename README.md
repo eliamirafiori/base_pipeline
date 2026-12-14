@@ -26,18 +26,32 @@ export VSI_CACHE_DIR="$CACHE_ROOT/vsi_videos"
 
 ### TEST KFS + TOP-K
 
+```shell
 nohup uv run python -u src/test_kfs_topk.py > results/test_topk_$(date +%Y%m%d).log 2>&1 &
+```
 
-#### TEST KFS + JEV
+### TEST KFS + JEV
 
+```shell
 nohup uv run python -u src/test_kfs_jev.py > results/test_jev_$(date +%Y%m%d).log 2>&1 &
+```
 
+```shell
 uv run python src/test_vlm_kfs.py \
   --config debiased \
   --vlm-model qwen2.5-vl-7b \
   --stage2-selector clip_topk \
   --max-videos 5 \
   --top-k 8 16 32
+```
+
+### TESTS
+
+nohup uv run python -u src/test_kfs_jev.py --dataset vsi --save-json results/jev_vsi.json > results/test_jev_vsi.log 2>&1 &
+
+nohup uv run python -u src/test_kfs_topk.py --dataset openeqa --openeqa-json data/open-eqa-v0.json --openeqa-frames data/frames > results/test_topk_openeqa.log 2>&1 &
+
+nohup uv run python -u src/test_kfs_topk.py --dataset ego4d_nlq --ego4d-json data/nlq_val_v2.json --ego4d-clips data/ego4d_clips > results/test_topk_ego4d.log 2>&1 &
 
 ## ENVIRONMENT
 

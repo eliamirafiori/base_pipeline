@@ -1,30 +1,25 @@
-import os
-import re
-import shutil
-import time
-import zipfile
-import cv2
-import torch
-import numpy as np
-
-from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
+import argparse
 from collections import defaultdict
+import json
+import os
 from pathlib import Path
-from datasets import load_dataset
-from huggingface_hub import hf_hub_download
-from PIL import Image
+import time
 
+import cv2
+import numpy as np
+from PIL import Image
+import torch
 from transformers import (
-    AutoModelForCausalLM,
     AutoModelForImageTextToText,
+    AutoModelForMultimodalLM,
     AutoProcessor,
     CLIPModel,
     CLIPProcessor,
-    AutoModelForMultimodalLM,
 )
 
 from base import UniformSamplingMethod
 from cascade import EgoMotionAndCascadeKFS
+from datasets_kfs import evaluate_record, iter_video_frames, load_benchmark
 from methods import (
     ColorHistogramMethod,
     FarnebackOpticalFlowMethod,
@@ -37,91 +32,21 @@ from methods import (
 
 
 # =====================================================================
-# 1. LOAD VSI-BENCH DATASET
+# 1. STAGE 1: QUESTION-AGNOSTIC KEYFRAME SELECTION
 # =====================================================================
-def load_vsi_bench(
-    config: str = "debiased", split: str = "test"
-) -> List[Dict[str, Any]]:
+def perform_kfs(video_source, kfs_method, max_frames=None, frame_size=(384, 288)):
     """
-    Loads VSI-Bench annotations using Hugging Face `load_dataset`.
-
-    Args:
-        config: 'full', 'debiased' (or 'unbiased'), or 'pruned'.
-        split:  Dataset split (VSI-Bench uses 'test').
+    Runs any swappable `kfs_method` on `video_source` without seeing the question.
+    Works with .mp4 files, OpenEQA image folders, and lists of PIL images.
     """
-    repo_id = "nyu-visionx/VSI-Bench"
-    config_files = {
-        "debiased": "test_debiased.parquet",
-        "unbiased": "test_debiased.parquet",
-        "pruned": "test_pruned.parquet",
-        "full": "test.jsonl",
-    }
-
-    if config not in config_files:
-        raise ValueError(
-            f"Unknown config '{config}'. Choose from: {list(config_files.keys())}"
-        )
-
-    filename = config_files[config]
-    local_file = hf_hub_download(
-        repo_id=repo_id, repo_type="dataset", filename=filename
-    )
-
-    builder = "parquet" if filename.endswith(".parquet") else "json"
-    dataset = load_dataset(builder, data_files={split: local_file}, split=split)
-
-    records: List[Dict[str, Any]] = []
-    for row in dataset:
-        options = row.get("options")
-        records.append(
-            {
-                "id": int(row["id"]),
-                "dataset": str(row["dataset"]),
-                "scene_name": str(row["scene_name"]),
-                "question_type": str(row.get("question_type", "unknown")),
-                "question": str(row["question"]),
-                "options": list(options) if options else None,
-                "ground_truth": str(row["ground_truth"]).strip(),
-            }
-        )
-
-    return records
-
-
-# =====================================================================
-# 2. KEYFRAME SELECTION (SWAPPABLE KFS METHOD + INTRINSIC METRICS)
-# =====================================================================
-def perform_kfs(
-    video_path: str,
-    kfs_method: Any,
-    max_frames: Optional[int] = None,
-    frame_size: Tuple[int, int] = (384, 288),
-) -> Tuple[List[Dict[str, Any]], Dict[str, float]]:
-    """
-    Runs any swappable `kfs_method` on `video_path` without seeing the question.
-
-    Returns:
-        sampled_video: Chronologically ordered list of dicts:
-                       [{"frame": PIL.Image, "timestamp": float}, ...]
-        metrics:       Intrinsic KFS quality stats (total_frames, selected_frames,
-                       compression_ratio, avg_sharpness, latency_ms_per_frame).
-    """
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise FileNotFoundError(f"Cannot open video file: {video_path}")
-
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-
-    sampled_video: List[Dict[str, Any]] = []
-    sharpness_scores: List[float] = []
-    frame_idx = 0
+    sampled_video = []
+    sharpness_scores = []
+    total_frames = 0
 
     t_start = time.perf_counter()
 
-    while True:
-        ret, frame_bgr = cap.read()
-        if not ret:
-            break
+    for frame_idx, timestamp, frame_bgr in iter_video_frames(video_source):
+        total_frames += 1
 
         if frame_idx == 0:
             kfs_method.set_reference(frame_bgr)
@@ -143,7 +68,8 @@ def perform_kfs(
             sampled_video.append(
                 {
                     "frame": Image.fromarray(frame_rgb),
-                    "timestamp": round(frame_idx / fps, 2),
+                    "frame_idx": frame_idx,
+                    "timestamp": timestamp,
                     "sharpness": round(sharpness, 1),
                     "trigger_score": round(float(score), 3),
                     "motion_label": getattr(kfs_method, "last_motion_label", "N/A"),
@@ -151,10 +77,7 @@ def perform_kfs(
                 }
             )
 
-        frame_idx += 1
-
     elapsed_sec = time.perf_counter() - t_start
-    cap.release()
 
     if max_frames is not None and len(sampled_video) > max_frames:
         even_indices = np.linspace(0, len(sampled_video) - 1, max_frames, dtype=int)
@@ -164,36 +87,29 @@ def perform_kfs(
     timestamps = [item["timestamp"] for item in sampled_video]
     max_gap_sec = float(np.max(np.diff(timestamps))) if len(timestamps) > 1 else 0.0
 
-    total_frames = max(1, frame_idx)
+    denom_frames = max(1, total_frames)
     selected_count = len(sampled_video)
     metrics = {
-        "total_frames": float(total_frames),
+        "total_frames": float(denom_frames),
         "selected_frames": float(selected_count),
-        "compression_ratio": selected_count / total_frames,
+        "compression_ratio": selected_count / denom_frames,
         "avg_sharpness": float(np.mean(sharpness_scores)) if sharpness_scores else 0.0,
         "max_gap_sec": max_gap_sec,
-        "latency_ms_per_frame": (elapsed_sec * 1000.0) / total_frames,
+        "latency_ms_per_frame": (elapsed_sec * 1000.0) / denom_frames,
     }
 
     return sampled_video, metrics
 
 
 # =====================================================================
-# 3. TWO-STAGE MODELS: CLIP QUESTION FILTER + MULTI-IMAGE VLM (SMOLVLM2)
+# 2. STAGE 2: CLIP RETRIEVERS (TOP-K, MMR DIVERSITY, CLIP-NMS)
 # =====================================================================
-def _unwrap_clip_features(output: Any) -> torch.Tensor:
-    """
-    Handles transformers >= 5.0 where `get_image_features` / `get_text_features`
-    return `BaseModelOutputWithPooling` instead of a raw `torch.Tensor`.
-    """
+def _unwrap_clip_features(output):
     return output.pooler_output if hasattr(output, "pooler_output") else output
 
 
-def load_clip_filter(model_id: str = "openai/clip-vit-base-patch32") -> Dict[str, Any]:
-    """
-    Loads OpenAI CLIP ViT-B/32 (~350 MB VRAM in FP16) to rank and retrieve
-    the top-K question-relevant keyframes before multi-image VLM inference.
-    """
+def load_clip_filter(model_id="openai/clip-vit-base-patch32"):
+    """Loads CLIP ViT-B/32 (~350 MB VRAM in FP16) for fast Stage 2 retrieval."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
 
@@ -210,15 +126,8 @@ def load_clip_filter(model_id: str = "openai/clip-vit-base-patch32") -> Dict[str
 
 
 @torch.no_grad()
-def encode_keyframes_clip(
-    clip_bundle: Dict[str, Any],
-    sampled_video: List[Dict[str, Any]],
-    batch_size: int = 32,
-) -> torch.Tensor:
-    """
-    Encodes all KFS-selected frames into L2-normalized CLIP embeddings in small
-    mini-batches (`batch_size=32`). Computed ONCE per video, not per question.
-    """
+def encode_keyframes_clip(clip_bundle, sampled_video, batch_size=32):
+    """Encodes all Stage 1 keyframes into L2-normalized CLIP vectors once per video."""
     if not sampled_video:
         return torch.empty(
             (0, 512), device=clip_bundle["device"], dtype=clip_bundle["dtype"]
@@ -229,7 +138,7 @@ def encode_keyframes_clip(
     device = clip_bundle["device"]
     dtype = clip_bundle["dtype"]
 
-    all_embeds: List[torch.Tensor] = []
+    all_embeds = []
     for start in range(0, len(sampled_video), batch_size):
         batch_images = [
             item["frame"] for item in sampled_video[start : start + batch_size]
@@ -247,78 +156,7 @@ def encode_keyframes_clip(
 
 
 @torch.no_grad()
-def rank_frames_clip_nms(
-    clip_bundle,
-    image_embeds,
-    questions,
-    max_top_k,
-    sim_threshold=0.90,
-    timestamps=None,
-    min_gap_sec=0.0,
-):
-    """
-    CLIP Non-Maximum Suppression: picks highest-relevance frames first and
-    suppresses candidates too visually similar (or too close in time) to
-    already-selected frames, backfilling if needed to reach up to `max_top_k`.
-    """
-    num_frames = image_embeds.shape[0]
-    if num_frames == 0 or not questions:
-        return [[] for _ in questions]
-
-    processor = clip_bundle["processor"]
-    model = clip_bundle["model"]
-    device = clip_bundle["device"]
-
-    text_inputs = processor(
-        text=questions, return_tensors="pt", padding=True, truncation=True
-    ).to(device)
-    text_embeds = _unwrap_clip_features(model.get_text_features(**text_inputs))
-    text_embeds = text_embeds / text_embeds.norm(dim=-1, keepdim=True)
-
-    rel_np = (text_embeds @ image_embeds.T).float().cpu().numpy()
-    sim_np = (image_embeds @ image_embeds.T).float().cpu().numpy()
-    ts_np = np.asarray(timestamps, dtype=np.float32) if timestamps is not None else None
-
-    k = min(max_top_k, num_frames)
-    ranked = []
-
-    for q_i in range(len(questions)):
-        order = np.argsort(-rel_np[q_i]).tolist()
-        kept = []
-        suppressed = set()
-
-        for cand in order:
-            if cand in suppressed:
-                continue
-            kept.append(int(cand))
-            if len(kept) == k:
-                break
-            for other in order:
-                if other == cand or other in kept or other in suppressed:
-                    continue
-                too_similar = float(sim_np[cand, other]) >= sim_threshold
-                too_close_in_time = (
-                    ts_np is not None
-                    and min_gap_sec > 0.0
-                    and abs(float(ts_np[cand] - ts_np[other])) < min_gap_sec
-                )
-                if too_similar or too_close_in_time:
-                    suppressed.add(other)
-
-        if len(kept) < k:
-            for cand in order:
-                if int(cand) not in kept:
-                    kept.append(int(cand))
-                if len(kept) == k:
-                    break
-
-        ranked.append(kept)
-
-    return ranked
-
-
-@torch.no_grad()
-def compute_clip_diversity(image_embeds: torch.Tensor) -> float:
+def compute_clip_diversity(image_embeds):
     """1.0 - mean off-diagonal cosine similarity (higher = more diverse viewpoints)."""
     n = image_embeds.shape[0]
     if n <= 1:
@@ -329,21 +167,31 @@ def compute_clip_diversity(image_embeds: torch.Tensor) -> float:
 
 
 @torch.no_grad()
-def rank_frames_clip_diversity(
-    clip_bundle: Dict[str, Any],
-    image_embeds: torch.Tensor,
-    questions: List[str],
-    max_top_k: int,
-    diversity_weight: float = 0.0,
-) -> List[List[int]]:
+def rank_frames_clip(
+    clip_bundle,
+    image_embeds,
+    sampled_video,
+    questions,
+    max_top_k,
+    mode="topk",
+    diversity_weight=0.25,
+    nms_sim_thresh=0.90,
+    nms_min_gap=0.0,
+):
     """
-    Vectorized CLIP retrieval. Always ranks frames (even when num_frames <= max_top_k)
-    so Top-8 and Top-16 never fall back to unranked prefix slicing.
-    Set `diversity_weight > 0` (e.g., 0.25) to penalize redundant visual frames.
+    Ranks keyframes per question using:
+      - mode="topk": pure CLIP cosine similarity
+      - mode="mmr":  Maximal Marginal Relevance (rel - diversity_weight * max_sim)
+      - mode="nms":  CLIP Non-Maximum Suppression on visual similarity / time gap
+
+    Always ranks frames (even when num_frames <= max_top_k) and returns
+    `(ranked_indices_per_q, score_matrix)`.
     """
     num_frames = image_embeds.shape[0]
-    if num_frames == 0:
-        return [[] for _ in questions]
+    if num_frames == 0 or not questions:
+        return [[] for _ in questions], np.zeros(
+            (len(questions), num_frames), dtype=np.float32
+        )
 
     processor = clip_bundle["processor"]
     model = clip_bundle["model"]
@@ -355,42 +203,76 @@ def rank_frames_clip_diversity(
     text_embeds = _unwrap_clip_features(model.get_text_features(**text_inputs))
     text_embeds = text_embeds / text_embeds.norm(dim=-1, keepdim=True)
 
-    k = min(max_top_k, num_frames)
     scores = text_embeds @ image_embeds.T
-
-    if diversity_weight <= 0.0:
-        return torch.topk(scores, k=k, dim=-1).indices.cpu().tolist()
-
     rel_np = scores.float().cpu().numpy()
+    k = min(max_top_k, num_frames)
+
+    if mode == "topk" or (mode == "mmr" and diversity_weight <= 0.0):
+        ranked = torch.topk(scores, k=k, dim=-1).indices.cpu().tolist()
+        return ranked, rel_np
+
     sim_np = (image_embeds @ image_embeds.T).float().cpu().numpy()
-    ranked = []
-    for q_i in range(len(questions)):
-        rel = rel_np[q_i]
-        selected = []
-        max_sim = np.zeros(num_frames, dtype=np.float32)
-        for _ in range(k):
-            mmr = rel - diversity_weight * max_sim
-            if selected:
-                mmr[selected] = -1e9
-            best = int(np.argmax(mmr))
-            selected.append(best)
-            max_sim = np.maximum(max_sim, sim_np[best])
-        ranked.append(selected)
-    return ranked
+
+    if mode == "mmr":
+        ranked = []
+        for q_i in range(len(questions)):
+            rel = rel_np[q_i]
+            selected = []
+            max_sim = np.zeros(num_frames, dtype=np.float32)
+            for _ in range(k):
+                mmr = rel - diversity_weight * max_sim
+                if selected:
+                    mmr[selected] = -1e9
+                best = int(np.argmax(mmr))
+                selected.append(best)
+                max_sim = np.maximum(max_sim, sim_np[best])
+            ranked.append(selected)
+        return ranked, rel_np
+
+    if mode == "nms":
+        ts_np = np.asarray(
+            [item["timestamp"] for item in sampled_video], dtype=np.float32
+        )
+        ranked = []
+        for q_i in range(len(questions)):
+            order = np.argsort(-rel_np[q_i]).tolist()
+            kept = []
+            suppressed = set()
+            for cand in order:
+                if cand in suppressed:
+                    continue
+                kept.append(int(cand))
+                if len(kept) == k:
+                    break
+                for other in order:
+                    if other == cand or other in kept or other in suppressed:
+                        continue
+                    too_similar = float(sim_np[cand, other]) >= nms_sim_thresh
+                    too_close = nms_min_gap > 0.0 and (
+                        abs(float(ts_np[cand] - ts_np[other])) < nms_min_gap
+                    )
+                    if too_similar or too_close:
+                        suppressed.add(other)
+            if len(kept) < k:
+                for cand in order:
+                    if int(cand) not in kept:
+                        kept.append(int(cand))
+                    if len(kept) == k:
+                        break
+            ranked.append(kept)
+        return ranked, rel_np
+
+    raise ValueError(f"Unknown retrieval mode '{mode}'. Choose: topk, mmr, nms")
 
 
-def load_small_vlm(
-    model_id: str = "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
-) -> Dict[str, Any]:
-    """
-    Loads HuggingFaceTB/SmolVLM2-2.2B-Instruct in FP16 (~4.4 GB VRAM) with
-    `do_image_splitting=False` so each keyframe uses 1 visual tile (64 tokens),
-    allowing up to Top-32 frames to run safely inside a 6 GB GTX 980 Ti.
-    """
+# =====================================================================
+# 3. ANSWER VLM LOADER & MULTI-FRAME VQA INFERENCE
+# =====================================================================
+def load_vlm(model_id="Qwen/Qwen3-VL-4B-Instruct"):
+    """Loads the multi-image VLM used to answer questions from Top-K keyframes."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
 
-    # Use "eager" on older GPUs (e.g., Maxwell GTX 980 Ti) and "sdpa" on Ampere+ (A100/L4/3090)
     is_ampere_plus = (
         torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
     )
@@ -398,12 +280,9 @@ def load_small_vlm(
 
     match model_id:
         case "HuggingFaceTB/SmolVLM2-2.2B-Instruct":
-            # Disable multi-crop image splitting so 32 frames stay well within 6 GB VRAM
             processor = AutoProcessor.from_pretrained(
                 model_id, do_image_splitting=False
             )
-
-            # Eager attention + FP16 ensures compatibility with Maxwell GPUs (GTX 980 Ti)
             model = AutoModelForImageTextToText.from_pretrained(
                 model_id,
                 dtype=dtype,
@@ -413,11 +292,12 @@ def load_small_vlm(
         case (
             "Qwen/Qwen3-VL-4B-Instruct"
             | "Qwen/Qwen3-VL-2B-Instruct"
+            | "Qwen/Qwen3.5-2B"
+            | "Qwen/Qwen3.5-4B"
             | "rayruiyang/VST-3B-SFT"
             | "Qwen/Qwen2.5-VL-7B-Instruct"
             | _
         ):
-            # Cap per-frame resolution so 32 frames fit comfortably in VRAM and run fast
             processor = AutoProcessor.from_pretrained(
                 model_id,
                 min_pixels=256 * 28 * 28,
@@ -432,6 +312,7 @@ def load_small_vlm(
 
     model.eval()
     return {
+        "model_id": model_id,
         "model": model,
         "processor": processor,
         "device": device,
@@ -440,23 +321,15 @@ def load_small_vlm(
 
 
 @torch.no_grad()
-def ask_vlm(
-    vlm_bundle: Dict[str, Any],
-    keyframes: List[Dict[str, Any]],
-    question: str,
-    options: Optional[List[str]] = None,
-) -> str:
-    """
-    Passes chronological keyframes natively to SmolVLM2 via chat-template
-    <image> placeholders and returns only the newly generated answer string.
-    """
+def ask_vlm(vlm_bundle, keyframes, question, options=None, task_type="mc"):
+    """Queries the VLM on chronologically ordered keyframes."""
     if not keyframes:
         return ""
 
     frames = [item["frame"] for item in keyframes]
     timestamps = ", ".join(f"{item['timestamp']}s" for item in keyframes)
 
-    if options:
+    if task_type == "mc" and options:
         choices_str = " ".join(options)
         query_text = (
             f"Chronological video frames at timestamps [{timestamps}].\n"
@@ -464,14 +337,22 @@ def ask_vlm(
             f"Options: {choices_str}\n"
             "Reply with only the option letter (A, B, C, or D)."
         )
-    else:
+        max_tokens = 12
+    elif task_type == "numerical":
         query_text = (
             f"Chronological video frames at timestamps [{timestamps}].\n"
             f"Question: {question}\n"
             "Reply with only a single number."
         )
+        max_tokens = 12
+    else:
+        query_text = (
+            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"Question: {question}\n"
+            "Reply concisely in one short phrase or sentence."
+        )
+        max_tokens = 32
 
-    # SmolVLM2 requires one {"type": "image"} entry per frame in the chat message
     content = [{"type": "image"} for _ in frames]
     content.append({"type": "text", "text": query_text})
     messages = [{"role": "user", "content": content}]
@@ -481,7 +362,9 @@ def ask_vlm(
     device = vlm_bundle["device"]
     dtype = vlm_bundle["dtype"]
 
-    prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
+    prompt = processor.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
     inputs = processor(text=prompt, images=frames, return_tensors="pt")
     inputs = {
         key: (
@@ -491,179 +374,19 @@ def ask_vlm(
     }
 
     prompt_len = inputs["input_ids"].shape[1]
-    output_ids = model.generate(**inputs, max_new_tokens=12, do_sample=False)
+    output_ids = model.generate(**inputs, max_new_tokens=max_tokens, do_sample=False)
     return processor.decode(
         output_ids[0, prompt_len:], skip_special_tokens=True
     ).strip()
 
 
 # =====================================================================
-# 4. ACCURACY EVALUATION AGAINST GROUND TRUTH
+# 4. MAIN TWO-STAGE EVALUATION PIPELINE (CLIP RETRIEVAL + VLM)
 # =====================================================================
-def _score_multiple_choice(
-    prediction: str, ground_truth: str, options: List[str]
-) -> float:
-    """
-    Scores multiple-choice questions (returns 1.0 if correct, 0.0 otherwise).
-    Accepts either the option letter (e.g., 'B') or the option's text content.
-    """
-    letter_match = re.search(r"\b([a-d])\b", prediction)
-    if letter_match and letter_match.group(1) == ground_truth:
-        return 1.0
-
-    for option in options:
-        opt_lower = option.lower().strip()
-        is_gt_option = opt_lower.startswith(f"{ground_truth}.") or opt_lower.startswith(
-            f"({ground_truth})"
-        )
-        if is_gt_option:
-            option_body = re.sub(r"^\(?[a-d]\)?\.?\s*", "", opt_lower)
-            if option_body and option_body in prediction:
-                return 1.0
-
-    return 1.0 if prediction == ground_truth else 0.0
-
-
-def _score_numerical_mra(prediction: str, ground_truth: str) -> float:
-    """
-    Scores numerical questions using VSI-Bench's Mean Relative Accuracy (MRA).
-    Measures how close the predicted number is to the ground truth across 10
-    tolerance levels (from 50% relative error down to 5% relative error).
-    """
-    pred_match = re.search(r"[-+]?\d*\.?\d+", prediction)
-    gt_match = re.search(r"[-+]?\d*\.?\d+", ground_truth)
-
-    if not pred_match or not gt_match:
-        return 1.0 if prediction == ground_truth else 0.0
-
-    pred_val = float(pred_match.group(0))
-    gt_val = float(gt_match.group(0))
-
-    if gt_val == 0.0:
-        return 1.0 if pred_val == 0.0 else 0.0
-
-    relative_error = abs(pred_val - gt_val) / abs(gt_val)
-    thresholds = np.linspace(0.50, 0.95, 10)
-    passed = [1.0 if relative_error < (1.0 - t) else 0.0 for t in thresholds]
-    return float(np.mean(passed))
-
-
-def evaluate_accuracy(
-    prediction: str,
-    ground_truth: str,
-    options: Optional[List[str]] = None,
-) -> float:
-    """
-    Compares the VLM's answer against the VSI-Bench ground truth.
-    Returns a score between 0.0 and 1.0.
-    """
-    pred_clean = prediction.strip().lower()
-    gt_clean = ground_truth.strip().lower()
-
-    if options:
-        return _score_multiple_choice(pred_clean, gt_clean, options)
-    return _score_numerical_mra(pred_clean, gt_clean)
-
-
-# =====================================================================
-# 5. VIDEO STREAMING FROM HUGGING FACE ARCHIVES
-# =====================================================================
-def iter_vsi_videos(
-    target_scenes: Optional[Set[str]] = None,
-    cache_dir: str = "./vsi_videos",
-    cleanup: bool = True,
-) -> Generator[Tuple[str, str], None, None]:
-    """
-    Streams VSI-Bench videos one dataset archive at a time (`arkitscenes.zip`,
-    `scannet.zip`, `scannetpp.zip`), yielding `(scene_name, local_mp4_path)`.
-    """
-    repo_id = "nyu-visionx/VSI-Bench"
-    archives = ("arkitscenes.zip", "scannet.zip", "scannetpp.zip")
-    remaining = set(target_scenes) if target_scenes is not None else None
-
-    base_dir = Path(cache_dir)
-    base_dir.mkdir(parents=True, exist_ok=True)
-
-    for zip_name in archives:
-        if remaining is not None and len(remaining) == 0:
-            break
-
-        print(f"\n[Storage] Downloading {zip_name}...")
-        local_zip = hf_hub_download(
-            repo_id=repo_id,
-            repo_type="dataset",
-            filename=zip_name,
-            local_dir=str(base_dir / "zips"),
-        )
-
-        extract_dir = base_dir / Path(zip_name).stem
-        extract_dir.mkdir(parents=True, exist_ok=True)
-
-        try:
-            with zipfile.ZipFile(local_zip, "r") as zf:
-                for member in sorted(zf.namelist()):
-                    if not member.endswith(".mp4"):
-                        continue
-
-                    scene_name = Path(member).stem
-                    if remaining is not None and scene_name not in remaining:
-                        continue
-
-                    extracted_path = zf.extract(member, path=extract_dir)
-                    if remaining is not None:
-                        remaining.remove(scene_name)
-
-                    yield scene_name, extracted_path
-        finally:
-            if cleanup:
-                print(f"[Storage] Removing temporary files for {zip_name}...")
-                shutil.rmtree(extract_dir, ignore_errors=True)
-                Path(local_zip).unlink(missing_ok=True)
-
-
-# =====================================================================
-# 6. MAIN TWO-STAGE EVALUATION PIPELINE
-# =====================================================================
-def main(
-    config: str = "debiased",
-    max_videos: Optional[int] = 5,
-    max_kfs_frames: Optional[int] = None,
-    top_k_values: Sequence[int] = (8, 16, 32),
-    clip_batch_size: int = 32,
-    video_cache_dir: str = os.environ.get("VSI_CACHE_DIR", "./vsi_videos"),
-) -> None:
-    """
-    Evaluates all swappable KFS methods on VSI-Bench (up to `max_videos`) using:
-      Stage 1: Question-agnostic KFS extraction + intrinsic quality metrics
-      Stage 2: Batched CLIP embedding + Top-K retrieval + SmolVLM2 scoring
-    """
-    top_k_list = sorted(set(top_k_values))
-    max_top_k = max(top_k_list)
-
-    # 1. Load VSI-Bench questions and group them by scene
-    vsi_questions = load_vsi_bench(config=config, split="test")
-    questions_by_scene: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for q in vsi_questions:
-        questions_by_scene[q["scene_name"]].append(q)
-
-    all_scenes = sorted(questions_by_scene.keys())
-    selected_scenes = set(all_scenes[:max_videos] if max_videos else all_scenes)
-    total_q = sum(len(questions_by_scene[s]) for s in selected_scenes)
-
-    print(
-        f"Loaded VSI-Bench ({config}): {total_q} questions across "
-        f"{len(selected_scenes)} videos."
-    )
-
-    VLM_MODEL = "Qwen/Qwen3-VL-4B-Instruct"
-
-    # 2. Load CLIP retriever (~350 MB VRAM) and SmolVLM2-2.2B (~4.4 GB VRAM) once on GPU
-    clip_bundle = load_clip_filter("openai/clip-vit-base-patch32")
-    vlm_bundle = load_small_vlm(VLM_MODEL)
-
-    # 3. Define the swappable KFS methods to benchmark (including Uniform baseline)
-    kfs_methods = [
-        UniformSamplingMethod(step=60),
+def build_kfs_methods():
+    """Returns the list of swappable Stage 1 KFS methods to benchmark."""
+    return [
+        UniformSamplingMethod(step=30),
         FourierMethod(threshold=0.55, blur_thresh=15.0),
         PixelIntensityMethod(threshold=70.0),
         ColorHistogramMethod(threshold=0.70, grid_size=(2, 2)),
@@ -673,18 +396,64 @@ def main(
         ),
         FarnebackOpticalFlowMethod(threshold=65.0, grid_size=(160, 120)),
         EgoMotionAndCascadeKFS(
-            flow_trigger_thresh=45,
-            static_sad_thresh=20,
-            blur_thresh=15.0,
-            orb_thresh=0.90,
+            min_pixel_diff=20.0,
+            min_flow_disp=45.0,
+            min_sharpness=15.0,
+            min_scene_change=0.90,
+            max_gap_frames=60,
         ),
         # QuaternionFourierFusionMethod(threshold=0.52, blur_thresh=15.0, adaptive=True),
     ]
 
-    # 4. Stream through VSI-Bench scenes and evaluate every KFS method
+
+def main(
+    dataset_name="vsi",
+    dataset_kwargs=None,
+    vlm_model="Qwen/Qwen3-VL-4B-Instruct",
+    clip_model="openai/clip-vit-base-patch32",
+    retrieval_mode="topk",
+    diversity_weight=0.25,
+    nms_sim_thresh=0.90,
+    nms_min_gap=0.0,
+    max_videos=None,
+    max_kfs_frames=None,
+    top_k_values=(8, 16, 32),
+    clip_batch_size=32,
+    save_json_path=None,
+):
+    top_k_list = sorted(set(top_k_values))
+    max_top_k = max(top_k_list)
+
+    # 1. Load dataset records & scene video streamer
+    records, iter_videos = load_benchmark(dataset_name, **(dataset_kwargs or {}))
+    questions_by_scene = defaultdict(list)
+    for q in records:
+        questions_by_scene[q["scene_name"]].append(q)
+
+    all_scenes = sorted(questions_by_scene.keys())
+    selected_scenes = set(all_scenes[:max_videos] if max_videos else all_scenes)
+    total_q = sum(len(questions_by_scene[s]) for s in selected_scenes)
+    needs_vlm = any(
+        q["task_type"] != "temporal_grounding"
+        for s in selected_scenes
+        for q in questions_by_scene[s]
+    )
+
+    print(
+        f"Loaded {dataset_name.upper()}: {total_q} questions across "
+        f"{len(selected_scenes)} videos (retrieval={retrieval_mode})."
+    )
+
+    # 2. Load CLIP retriever (and VLM only if dataset requires text VQA / LLM-Match)
+    clip_bundle = load_clip_filter(clip_model)
+    vlm_bundle = load_vlm(vlm_model) if needs_vlm else None
+
+    kfs_methods = build_kfs_methods()
+
     stats = defaultdict(
         lambda: {
             "acc_by_k": defaultdict(list),
+            "acc_by_type_k": defaultdict(lambda: defaultdict(list)),
             "selected_frames": [],
             "compression_ratio": [],
             "avg_sharpness": [],
@@ -693,11 +462,11 @@ def main(
             "latency_ms": [],
         }
     )
+    json_logs = []
 
-    for vid_idx, (scene_name, video_path) in enumerate(
-        iter_vsi_videos(
-            target_scenes=selected_scenes, cache_dir=video_cache_dir, cleanup=False
-        ),
+    # 3. Stream through scenes and benchmark every KFS method
+    for vid_idx, (scene_name, video_source) in enumerate(
+        iter_videos(target_scenes=selected_scenes),
         start=1,
     ):
         scene_questions = questions_by_scene[scene_name]
@@ -708,9 +477,11 @@ def main(
         )
 
         for method in kfs_methods:
-            # Stage 1: Extract keyframes once per video (question-agnostic)
+            t_m = time.perf_counter()
+
+            # Stage 1: Question-agnostic KFS
             sampled_video, kfs_metrics = perform_kfs(
-                video_path=video_path,
+                video_source=video_source,
                 kfs_method=method,
                 max_frames=max_kfs_frames,
             )
@@ -723,6 +494,7 @@ def main(
             stats[method.name]["max_gap_sec"].append(kfs_metrics["max_gap_sec"])
             stats[method.name]["latency_ms"].append(kfs_metrics["latency_ms_per_frame"])
 
+            # Stage 2A: Encode Stage 1 frames once & rank per question
             image_embeds = encode_keyframes_clip(
                 clip_bundle=clip_bundle,
                 sampled_video=sampled_video,
@@ -730,45 +502,96 @@ def main(
             )
             stats[method.name]["diversity"].append(compute_clip_diversity(image_embeds))
 
-            ranked_indices_per_q = rank_frames_clip_diversity(
+            ranked_indices_per_q, score_matrix = rank_frames_clip(
                 clip_bundle=clip_bundle,
                 image_embeds=image_embeds,
+                sampled_video=sampled_video,
                 questions=question_texts,
                 max_top_k=max_top_k,
-                diversity_weight=0.00,  # Set e.g. 0.25 for MMR diversity
+                mode=retrieval_mode,
+                diversity_weight=diversity_weight,
+                nms_sim_thresh=nms_sim_thresh,
+                nms_min_gap=nms_min_gap,
             )
 
-            # Stage 2: Slice top-K frames per question (sorted chronologically) with subset cache
+            # Stage 2B: Evaluate Top-K budgets with subset caching
             vlm_cache = {}
             for k in top_k_list:
-                for q, ranked_indices in zip(scene_questions, ranked_indices_per_q):
+                for q_i, (q, ranked_indices) in enumerate(
+                    zip(scene_questions, ranked_indices_per_q)
+                ):
                     chosen_indices = tuple(sorted(ranked_indices[:k]))
                     cache_key = (q["id"], chosen_indices)
+                    top_frames = [sampled_video[i] for i in chosen_indices]
 
-                    if cache_key in vlm_cache:
+                    if q["task_type"] == "temporal_grounding":
+                        vlm_answer = ""
+                    elif cache_key in vlm_cache:
                         vlm_answer = vlm_cache[cache_key]
                     else:
-                        top_frames = [sampled_video[i] for i in chosen_indices]
                         vlm_answer = ask_vlm(
                             vlm_bundle=vlm_bundle,
                             keyframes=top_frames,
                             question=q["question"],
                             options=q["options"],
+                            task_type=q["task_type"],
                         )
                         vlm_cache[cache_key] = vlm_answer
 
-                    acc = evaluate_accuracy(
+                    acc = evaluate_record(
+                        record=q,
                         prediction=vlm_answer,
-                        ground_truth=q["ground_truth"],
-                        options=q["options"],
+                        selected_frames=top_frames,
+                        judge_bundle=(
+                            vlm_bundle if q["task_type"] == "open_qa" else None
+                        ),
                     )
                     stats[method.name]["acc_by_k"][k].append(acc)
+                    stats[method.name]["acc_by_type_k"][q["question_type"]][k].append(
+                        acc
+                    )
+
+                    if save_json_path and k == max_top_k:
+                        json_logs.append(
+                            {
+                                "method": method.name,
+                                "scene_name": scene_name,
+                                "question_id": q["id"],
+                                "question_type": q["question_type"],
+                                "question": q["question"],
+                                "ground_truth": q["ground_truth"],
+                                "prediction": vlm_answer,
+                                "acc": round(acc, 4),
+                                "selected_frames": [
+                                    {
+                                        "frame_idx": sampled_video[i]["frame_idx"],
+                                        "timestamp": sampled_video[i]["timestamp"],
+                                        "sharpness": sampled_video[i]["sharpness"],
+                                        "trigger_score": sampled_video[i][
+                                            "trigger_score"
+                                        ],
+                                        "motion_label": sampled_video[i][
+                                            "motion_label"
+                                        ],
+                                        "clip_score": round(
+                                            float(score_matrix[q_i, i]), 4
+                                        ),
+                                    }
+                                    for i in chosen_indices
+                                ],
+                            }
+                        )
+
+            print(
+                f"  - {method.name:<32}: {len(sampled_video):>3} KFs "
+                f"({time.perf_counter() - t_m:.1f}s)"
+            )
 
             del image_embeds
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    # 5. Print comprehensive comparison table (Intrinsic KFS + Per-Top-K VLM Accuracies)
+    # 4. Print main summary table
     k_headers = " | ".join(f"{f'Top-{k} Acc':>10}" for k in top_k_list)
     header = (
         f"{'KFS Method':<32} | {'Avg KFs':>7} | {'Keep %':>6} | "
@@ -778,8 +601,8 @@ def main(
 
     print("\n" + "=" * table_width)
     print(
-        f"VSI-BENCH ({config.upper()}) TWO-STAGE SUMMARY — "
-        f"{len(selected_scenes)} VIDEOS (CLIP Top-{top_k_list} -> {VLM_MODEL})"
+        f"{dataset_name.upper()} TWO-STAGE SUMMARY — {len(selected_scenes)} VIDEOS "
+        f"(CLIP[{retrieval_mode}] Top-{top_k_list} -> {vlm_model if needs_vlm else 'Hit@K'})"
     )
     print("=" * table_width)
     print(header)
@@ -808,7 +631,28 @@ def main(
             f"{sharp:>9.1f} | {lat_ms:>8.2f} | {k_row}"
         )
 
-    # 6. Print Pearson correlation between Stage 1 metrics and Top-K VQA accuracy
+    # 5. Print per-question_type breakdown for Uniform vs Cascade (and all methods)
+    all_q_types = sorted(
+        {qt for m in kfs_methods for qt in stats[m.name]["acc_by_type_k"].keys()}
+    )
+    if all_q_types:
+        print("\n" + "-" * table_width)
+        print(f"PER-CATEGORY ACCURACY AT TOP-{max_top_k}")
+        print("-" * table_width)
+        qt_header = f"{'KFS Method':<32} | " + " | ".join(
+            f"{qt[:14]:>14}" for qt in all_q_types
+        )
+        print(qt_header)
+        print("-" * len(qt_header))
+        for method in kfs_methods:
+            cells = []
+            for qt in all_q_types:
+                vals = stats[method.name]["acc_by_type_k"][qt][max_top_k]
+                acc_val = float(np.mean(vals)) * 100.0 if vals else 0.0
+                cells.append(f"{acc_val:>13.2f}%")
+            print(f"{method.name:<32} | " + " | ".join(cells))
+
+    # 6. Print Stage 1 metric vs. VQA accuracy Pearson correlation
     metric_series = {
         "Avg KFs": [
             float(np.mean(stats[m.name]["selected_frames"])) for m in kfs_methods
@@ -844,11 +688,96 @@ def main(
             corr_cells.append(f"Top-{k}: {r:+.3f}")
         print(f"{m_name:<16} | " + " | ".join(corr_cells))
 
+    if save_json_path:
+        out_path = Path(save_json_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "w") as f:
+            json.dump(json_logs, f, indent=2)
+        print(f"\n[Log] Saved detailed explainability trace to {out_path}")
+
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Two-Stage KFS + CLIP Top-K Benchmark")
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="vsi",
+        choices=["vsi", "openeqa", "ego4d_nlq"],
+        help="Benchmark dataset to run.",
+    )
+    parser.add_argument(
+        "--config", type=str, default="debiased", help="VSI-Bench split config."
+    )
+    parser.add_argument(
+        "--max-videos", type=int, default=None, help="Limit number of scenes."
+    )
+    parser.add_argument(
+        "--top-k", type=int, nargs="+", default=[8, 16, 32], help="Top-K budgets."
+    )
+    parser.add_argument(
+        "--retrieval",
+        type=str,
+        default="topk",
+        choices=["topk", "mmr", "nms"],
+        help="Stage 2 CLIP selection strategy.",
+    )
+    parser.add_argument(
+        "--diversity-weight", type=float, default=0.25, help="MMR lambda weight."
+    )
+    parser.add_argument(
+        "--nms-sim-thresh", type=float, default=0.90, help="CLIP-NMS cosine threshold."
+    )
+    parser.add_argument(
+        "--nms-min-gap", type=float, default=0.0, help="CLIP-NMS min gap in seconds."
+    )
+    parser.add_argument("--vlm-model", type=str, default="Qwen/Qwen3-VL-4B-Instruct")
+    parser.add_argument(
+        "--clip-model", type=str, default="openai/clip-vit-base-patch32"
+    )
+    parser.add_argument(
+        "--openeqa-json", type=str, default=None, help="Path to open-eqa-v0.json."
+    )
+    parser.add_argument(
+        "--openeqa-frames", type=str, default=None, help="Path to OpenEQA frames dir."
+    )
+    parser.add_argument(
+        "--ego4d-json", type=str, default=None, help="Path to nlq_val_v2.json."
+    )
+    parser.add_argument(
+        "--ego4d-clips", type=str, default=None, help="Path to Ego4D clips dir."
+    )
+    parser.add_argument(
+        "--save-json", type=str, default=None, help="Optional JSON log output path."
+    )
+    args = parser.parse_args()
+
+    if args.dataset == "vsi":
+        ds_kwargs = {
+            "config": args.config,
+            "cache_dir": os.environ.get("VSI_CACHE_DIR", "./vsi_videos"),
+            "cleanup": False,
+        }
+    elif args.dataset == "openeqa":
+        ds_kwargs = {
+            "annotations_path": args.openeqa_json,
+            "frames_dir": args.openeqa_frames,
+        }
+    else:  # ego4d_nlq
+        ds_kwargs = {
+            "annotations_path": args.ego4d_json,
+            "clips_dir": args.ego4d_clips,
+        }
+
     main(
-        config="debiased",
-        max_videos=5,
-        max_kfs_frames=None,
-        top_k_values=(8, 16, 32),
+        dataset_name=args.dataset,
+        dataset_kwargs=ds_kwargs,
+        vlm_model=args.vlm_model,
+        clip_model=args.clip_model,
+        retrieval_mode=args.retrieval,
+        diversity_weight=args.diversity_weight,
+        nms_sim_thresh=args.nms_sim_thresh,
+        nms_min_gap=args.nms_min_gap,
+        max_videos=args.max_videos,
+        top_k_values=tuple(args.top_k),
+        save_json_path=args.save_json,
     )
