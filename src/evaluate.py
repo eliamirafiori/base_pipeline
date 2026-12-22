@@ -98,8 +98,10 @@ def run_one(
     if len(ranked) > 1:
         sel_embeds = frame_embeds[ranked]  # (k, 512)
         sim_mat = sel_embeds @ sel_embeds.T  # (k, k)
-        off_diag = sim_mat[~np.eye(len(ranked), dtype=bool)].cpu().numpy()
-        diversity = float(1.0 - np.mean(off_diag))
+        n = sim_mat.shape[0]
+        mask = ~torch.eye(n, dtype=bool, device=sim_mat.device)
+        off_diag = sim_mat[mask].cpu().numpy()
+        diversity = float(1.0 - np.mean(off_diag)) if off_diag.size > 0 else 0.0
     else:
         diversity = 0.0
 

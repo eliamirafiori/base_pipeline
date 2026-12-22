@@ -33,6 +33,15 @@ def get_clip(model_id=DEFAULT_CLIP, device="auto"):
     return _MODELS[key]
 
 
+def _unwrap_clip_output(output):
+    """Extract a tensor from CLIP output objects if needed."""
+    if hasattr(output, "image_embeds"):
+        return output.image_embeds
+    if hasattr(output, "pooler_output"):
+        return output.pooler_output
+    return output
+
+
 @torch.no_grad()
 def encode_frames(bundle, images, batch_size=32):
     """Encode a list of PIL images into L2-normalized CLIP vectors.
@@ -48,7 +57,8 @@ def encode_frames(bundle, images, batch_size=32):
         batch = images[start : start + batch_size]
         inputs = bundle["processor"](images=batch, return_tensors="pt")
         pixels = inputs["pixel_values"].to(bundle["device"], bundle["dtype"])
-        embeds = bundle["model"].get_image_features(pixel_values=pixels)
+        raw = bundle["model"].get_image_features(pixel_values=pixels)
+        embeds = _unwrap_clip_output(raw)
         embeds = embeds / embeds.norm(dim=-1, keepdim=True)
         chunks.append(embeds)
     return torch.cat(chunks, dim=0)
@@ -67,7 +77,8 @@ def encode_text(bundle, questions):
     inputs = bundle["processor"](
         text=questions, return_tensors="pt", padding=True, truncation=True
     ).to(bundle["device"])
-    embeds = bundle["model"].get_text_features(**inputs)
+    raw = bundle["model"].get_text_features(**inputs)
+    embeds = _unwrap_clip_output(raw)
     return embeds / embeds.norm(dim=-1, keepdim=True)
 
 

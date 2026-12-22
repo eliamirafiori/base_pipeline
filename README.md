@@ -57,6 +57,31 @@ VLM_MIN_PIXELS=50176 VLM_MAX_PIXELS=50176 python -m src.main \
   --clip-device cpu --answer-max-frames 2
 ```
 
+## Run the baseline on a cluster (background)
+
+```bash
+# Using nohup (simple background run)
+nohup .venv/bin/python -m src.main \
+  --dataset vsi --method all --top-k 8 16 32 --max-videos 5 \
+  --out runs/vsi_baseline > runs/vsi_baseline.log 2>&1 &
+
+# Check progress
+tail -f runs/vsi_baseline.log
+
+# Using SLURM (common on A100 clusters)
+sbatch <<'EOF'
+#!/bin/bash
+#SBATCH --job-name=kfs_baseline
+#SBATCH --gres=gpu:1
+#SBATCH --mem=32G
+#SBATCH --time=24:00:00
+#SBATCH --output=runs/vsi_baseline_%j.log
+.venv/bin/python -m src.main \
+  --dataset vsi --method all --top-k 8 16 32 --max-videos 5 \
+  --out runs/vsi_baseline
+EOF
+```
+
 ## Outputs
 
 Each run writes `runs/<timestamp>/`:
