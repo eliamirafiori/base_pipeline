@@ -2,5 +2,7 @@ src/__pycache__/*
 src/assets/*
 
 vsi_videos/*
+runs/*
+.venv/*
 
 TOKENS.md
