@@ -1,8 +1,10 @@
-"""All classic key-frame selection methods live here.
+"""Classic Key Frame Selection (KFS) methods.
 
-Researchers add, remove or tune a method by editing this file only: subclass
-``KFSMethod`` and add one entry to ``KFS_METHODS`` / ``DEFAULT_PARAMS``.
-Stage-1 selection never sees a question.
+Each method exposes a flat ``select(video_source) -> (frames, metrics)``
+interface.  Stage 1 is question-agnostic: it never sees the question.
+
+Researchers add a method by subclassing ``KFSMethod`` and registering it in
+``KFS_METHODS``.
 """
 
 from abc import ABC, abstractmethod
@@ -30,12 +32,12 @@ class Frame:
 
     @property
     def frame(self):
-        """Legacy field name for the PIL image."""
+        """Legacy alias for the PIL image."""
         return self.image
 
 
 class KFSMethod(ABC):
-    """Common interface shared by classic and learned methods."""
+    """Common interface for all KFS methods."""
 
     def __init__(self, name: str, threshold: float = 0.0):
         self.name = name
@@ -561,7 +563,7 @@ KFS_METHODS = {
     "cascade": EgoMotionAndCascadeKFS,
 }
 
-# Settings used by the legacy benchmark; params can override any of them.
+# Default parameters used by the legacy benchmark; params can override any of them.
 DEFAULT_PARAMS = {
     "uniform": {"step": 30},
     "fourier": {"threshold": 0.55, "blur_thresh": 15.0},

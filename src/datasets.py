@@ -1,4 +1,4 @@
-"""Dataset adapters and scorers shared by every pipeline.
+"""Dataset adapters and scorers.
 
 Only this file knows how a dataset is laid out on disk or on the Hub.  It
 produces ``Record`` objects and video iterators; nothing here loads a model.
@@ -313,7 +313,7 @@ def _load_ego4d_nlq(annotations_path=None, clips_dir=None, split=None):
 
 
 # ---------------------------------------------------------------------------
-# Generic local adapters (HD-EPIC, Castle, and any new JSON/CSV dataset)
+# Generic local adapters (HD-EPIC, Castle)
 # ---------------------------------------------------------------------------
 def _read_rows(path):
     """Read JSON, JSONL or CSV annotations into a list of dictionaries."""
@@ -405,8 +405,7 @@ def load_records(dataset_name="vsi", config=None, split=None):
     """Return all ``Record`` objects for a dataset.
 
     ``config`` is a plain dict of adapter options.  The video iterator is
-    attached to the returned ``RecordList`` as ``records.video_iterator`` so
-    callers can use one object for both questions and videos.
+    attached to the returned ``RecordList`` as ``records.video_iterator``.
     """
     name = dataset_name.lower().strip().replace("-", "").replace("_", "")
     key = {
@@ -426,11 +425,7 @@ def load_records(dataset_name="vsi", config=None, split=None):
 
 
 def iter_videos(dataset_name=None, records=None, target_scenes=None):
-    """Yield ``(scene_name, video_source)`` from a loaded record list.
-
-    Both ``iter_videos(records, target_scenes=...)`` and the documented
-    ``iter_videos(dataset, records, target_scenes)`` form are accepted.
-    """
+    """Yield ``(scene_name, video_source)`` from a loaded record list."""
     if records is None:
         records = dataset_name
     if not hasattr(records, "video_iterator"):
@@ -441,9 +436,7 @@ def iter_videos(dataset_name=None, records=None, target_scenes=None):
 def validate(dataset_name="vsi", config=None, split=None, max_videos=None, records=None):
     """Preflight: check annotations and video paths before loading any model.
 
-    Returns ``(ok, issues)``.  Missing files become readable messages, never a
-    traceback halfway through a GPU run.  Synthetic ``records`` may be passed
-    directly by tests that do not need a Hub download.
+    Returns ``(ok, issues)``.  Missing files become readable messages.
     """
     if records is None:
         try:
@@ -486,11 +479,6 @@ def validate(dataset_name="vsi", config=None, split=None, max_videos=None, recor
     if missing:
         issues.append(f"{len(missing)} video(s) missing, e.g. {missing[:3]}")
     return not issues, issues
-
-
-def validate_dataset(dataset_name="vsi", config=None, split=None, max_videos=None):
-    """Alias used by the requirements; delegates to :func:`validate`."""
-    return validate(dataset_name, config, split, max_videos)
 
 
 # ---------------------------------------------------------------------------
@@ -546,40 +534,6 @@ def score_token_f1(prediction, ground_truths):
     return float(best)
 
 
-def score_openeqa_llm_match(question, prediction, ground_truths, judge_bundle):
-    """OpenEQA LLM-Match using the answer VLM in text-only mode."""
-    gt_str = "; ".join(ground_truths)
-    prompt_text = (
-        "You are an evaluator grading an embodied QA answer on a 1 to 5 scale.\n"
-        "1 = completely wrong, 3 = partially correct, 5 = fully correct.\n"
-        f"Question: {question}\n"
-        f"Reference answer(s): {gt_str}\n"
-        f"Model answer: {prediction}\n"
-        "Reply with ONLY a single integer from 1 to 5."
-    )
-    processor = judge_bundle["processor"]
-    model = judge_bundle["model"]
-    device = judge_bundle["device"]
-    try:
-        messages = [{"role": "user", "content": [{"type": "text", "text": prompt_text}]}]
-        prompt = processor.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
-        inputs = processor(text=prompt, return_tensors="pt").to(device)
-        prompt_len = inputs["input_ids"].shape[1]
-        with torch.no_grad():
-            output_ids = model.generate(**inputs, max_new_tokens=4, do_sample=False)
-        reply = processor.decode(
-            output_ids[0, prompt_len:], skip_special_tokens=True
-        ).strip()
-        match = re.search(r"[1-5]", reply)
-        if match:
-            return (int(match.group(0)) - 1) / 4.0
-    except Exception:
-        pass
-    return score_token_f1(prediction, ground_truths)
-
-
 def score_temporal_hit(selected_frames, gt_window, margin_sec=1.0):
     """Ego4D NLQ Temporal Hit@K: any selected timestamp inside the window."""
     if not selected_frames or gt_window is None:
@@ -611,6 +565,7 @@ def evaluate_record(record, prediction="", selected_frames=None, judge_bundle=No
     if record.task_type == "open_qa":
         gts = [record.ground_truth] + list(record.extra_answers)
         if judge_bundle is not None:
-            return score_openeqa_llm_match(record.question, prediction, gts, judge_bundle)
+            # LLM-match would go here; falls back to token-F1 without a judge
+            return score_token_f1(prediction, gts)
         return score_token_f1(prediction, gts)
     raise ValueError(f"Unknown task_type: {record.task_type}")

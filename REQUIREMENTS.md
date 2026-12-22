@@ -1,81 +1,103 @@
-# REQUIREMENTS — KFS baseline evaluation study
+# REQUIREMENTS — KFS Evaluation System for ICCV 2027
 
-## 1. Context
+## 1. Goal
 
-Paper-grade baseline for comparing Key Frame Selection (KFS) methods across two keyframe-selection pipelines and five datasets. The best controlled configuration becomes the reference that a future learnable KFS method must beat. `src/test_kfs_topk.py`, `src/test_kfs_jev.py`, `src/methods.py`, `src/cascade.py`, `src/base.py`, `src/datasets_kfs.py` are the legacy reference; their algorithms are preserved unchanged.
+Build a simple, readable evaluation system to test Key Frame Selection (KFS)
+methods, pipelines, and datasets for a VQA paper at ICCV 2027. The best
+controlled configuration becomes the baseline to beat. A learnable KFS method
+will be trained later on data saved by this system.
 
-This codebase is the **baseline only**: 9 classic KFS methods × both pipelines (`topk`, `decision`) × top-k `[8, 16, 32]`, driven by CLI flags. No YAML/config files anywhere. No learned KFS yet.
+## 2. Scope
 
-## 2. Decisions
-
-| Topic | Decision |
-| --- | --- |
-| Experiment definition | CLI flags only (`python -m src.main ...`); no YAML config files |
-| Baseline | Controlled comparison of all 9 KFS methods × both pipelines; best empirical arm documented after the full sweep |
-| Statistics | Seeded 95% bootstrap confidence interval over questions |
-| Install/workflow | Pip + `python -m`, cluster/A100 target; legacy UV/config files removed |
-| Legacy scripts | Kept untouched as the regression oracle (`tests/test_legacy_compare.py`) |
-| Uniform baseline stride | Locked at `step=30` (see `NOTES.md`); drift between runs is a regression |
+- **Flat codebase:** readable by anyone in 5 minutes. No YAML, no block
+  pipelines, no hidden state, no magic dicts.
+- **VSI-Bench first**, then OpenEQA, HD-EPIC, Ego4D, Castle.
+- **SQLite database** storing per-frame metadata + CLIP embeddings.
+- **Stage 2:** CLIP embeddings + cosine similarity + Top-K (Pipeline 1 only
+  for now; Decision pipeline can be added later).
+- **VLM:** Qwen2-VL-2B-Instruct for answering.
+- **Output:** simple CSV with one row per (method, top_k, video, question).
+- **Cluster:** Python 3.12, NVIDIA A100.
 
 ## 3. Pipelines
 
-Both pipelines share Stage 1 (question-agnostic KFS) and Stages 3–4 (VLM answer + task scorer); they differ in how keyframes are selected.
+Only Pipeline 1 is implemented initially:
 
-- **Pipeline 1 (`--pipeline topk`):** KFS keyframes → CLIP embeddings → Top-K / MMR / NMS retrieval by question similarity → VLM answer. Reference: `src/test_kfs_topk.py`.
-- **Pipeline 2 (`--pipeline decision`):** KFS keyframes → per-frame Yes/No relevance logits from a VLM → Top-K by relevance probability → VLM answer. Reference: `src/test_kfs_jev.py`. Stage 2 does not use CLIP.
+- **Pipeline 1 (CLIP Top-K):**
+  1. KFS method samples keyframes from video (question-agnostic, Stage 1)
+  2. CLIP embeds each keyframe → stored in SQLite with `features` column
+  3. CLIP embeds the question → cosine similarity vs all frame vectors → Top-K
+  4. Qwen answers using Top-K frames + question + options
+  5. Score answer → log to CSV
+
+Pipeline 2 (Decision model, VLM Yes/No per frame) can be added later as a
+simple alternative Stage 2.
 
 ## 4. Data contract
 
-`Record`: `id, dataset, scene_name, question_type, question, options, ground_truth, extra_answers, gt_window, task_type` where `task_type` is one of `mc`, `numerical`, `open_qa`, `temporal_grounding`.
+`Record`: `id, dataset, scene_name, question_type, question, options,
+ground_truth, extra_answers, gt_window, task_type`
 
-`Frame`: `image/frame (PIL.Image), frame_idx, timestamp, sharpness, trigger_score, motion_label, stage_reached`.
+`Frame`: `image (PIL.Image), frame_idx, timestamp, sharpness, trigger_score,
+motion_label, stage_reached`
 
-Selection output: `ranked_indices` (per question) and `score_matrix` (`Q x N`) saved as `.npz` for later learnable-KFS training.
+SQLite `frames` table:
+`video_id, frame_idx, timestamp, image_path, kfs_method, sharpness,
+trigger_score, features (BLOB: CLIP embedding)`
 
 ## 5. Functional requirements
 
-### FR-1 — Dataset layer
-- First-class adapters for VSI-Bench, OpenEQA, Ego4D-NLQ; generic flag-driven adapters for HD-EPIC and Castle (`src/datasets.py`).
-- `validate()` preflight reports missing videos/annotations before any model load.
-- Scorers: MC accuracy, numerical MRA, token-F1, OpenEQA LLM-match, temporal Hit@K.
+### FR-1 — KFS layer
+- Nine classic methods: uniform, fourier, pixel_intensity, color_histogram,
+  local_descriptor, lucas_kanade, farneback, quaternion_fourier, cascade
+- Single `select(video) -> list[Frame]` interface per method
+- Question-agnostic, deterministic
 
-### FR-2 — KFS layer
-- Nine classic methods with stable ids in `kfs.KFS_METHODS` + `DEFAULT_PARAMS`.
-- Single `perform_kfs()` producing `Frame` objects and timing/compression metrics.
-- Stage 1 is question-agnostic and deterministic; uniform stride locked to 30.
+### FR-2 — Database
+- SQLite database with `frames` table
+- `features` column stores serialized CLIP embedding (BLOB)
+- One row per selected keyframe per video per KFS method
 
-### FR-3 — Pipelines
-- Ordered blocks (`src/pipeline.py`) reading flat CLI options from `state["args"]`.
-- Both selection stages return `Q x N` score matrices and sorted top-k indices.
-- VLM answers cached per `(question_id, sorted selected indices)` across top-k budgets.
+### FR-3 — Pipeline (CLIP Top-K)
+- CLIP encodes frames and questions
+- Cosine similarity ranks frames per question
+- Top-K selection → Qwen answers
+- Qwen answers cached per (question_id, sorted selected indices)
 
-### FR-4 — Reporting
-- `runs/<timestamp>/report.md`, `summary.csv`, `summary.json`, `per_question.jsonl`, `per_category.csv`, `score_matrices/*.npz`.
-- Seeded 95% bootstrap CI for every accuracy; per-category accuracy at max top-k.
-- `summary.csv` columns: method, pipeline, dataset, top_k, accuracy, ci_low, ci_high, avg_kfs, keep_pct, ms_per_frame.
+### FR-4 — Datasets
+- VSI-Bench adapter first (setup, validate, load_records, iter_videos)
+- OpenEQA, HD-EPIC, Ego4D, Castle added later
+- `validate()` preflight checks files before any model loads
 
 ### FR-5 — CLI
-- `--method` (repeatable or omitted for all), `--pipeline {topk,decision,both}`, `--top-k` (default `8 16 32`), `--dataset`, `--vsi-config`, `--annotations`, `--frames-dir`, `--clips-dir`, `--max-videos`, `--max-frames`, `--vlm`, `--clip`, `--clip-device`, `--retrieval`, `--batch-size`, `--decision-max-frames`, `--answer-max-frames`, `--seed`, `--out`.
-- Same videos, VLM, prompts, top-k list and seed across all arms.
+- `--dataset`, `--method` (repeatable or `all`), `--pipeline`,
+  `--top-k` (default `8 16 32`), `--max-videos`, `--vlm`, `--clip`,
+  `--seed`, `--out`
 
-### FR-6 — Regression safety
-- `tests/test_legacy_compare.py` checks Stage-1 frame indices and scores against the legacy methods on a fixed 5-video VSI subset (60 sampled frames each).
+### FR-6 — Reporting
+- `runs/<timestamp>/results.csv` — one row per (method, top_k, video, question)
+- Columns: `method, top_k, video_id, question_id, accuracy, avg_kfs,
+  keep_pct, ms_per_frame, diversity, runtime_sec`
 
-## 6. Non-functional requirements
+## 6. Metrics
 
-- Preserve legacy code; PEP 8, simple isolated modules (6 core files + `main.py`).
-- `tqdm` progress bars; models loaded once per run and GPU cache cleared between arms.
-- Clear preflight errors for missing datasets; CPU-only unit tests.
-- No YAML files; no PyYAML dependency; no UV/pyproject/uv.lock remnants.
+- **Accuracy:** MC (0/1), numerical MRA, open QA token-F1 / LLM-match,
+  temporal Hit@K
+- **Efficiency:** avg_kfs, keep_pct, ms_per_frame, runtime_sec
+- **Quality:** diversity (1 - mean off-diagonal cosine similarity)
 
-## 7. Baseline policy
+## 7. Non-functional
 
-Run `python -m src.main` on a fixed video subset and VLM across all arms. Compare per-method/pipeline/top-k accuracies with 95% CIs and KFS cost (`avg_kfs`, `keep_pct`, `ms_per_frame`). Document the best controlled arm before starting the learnable KFS work. `README.md` result tables are historical (mixed subsets/VLMs) and are not comparable.
+- No YAML files; no PyYAML dependency
+- Python 3.12 compatible
+- Cluster/A100 target (torch + transformers versions that work on A100)
+- `tqdm` progress bars on long loops
+- Models loaded once per run
 
 ## 8. Acceptance criteria
 
-1. `python -m src.main` runs all 9 methods × both pipelines × `[8, 16, 32]` and writes all outputs listed in FR-4.
-2. `python -m pytest tests/ -q` passes on CPU, including the legacy regression check.
-3. Missing dataset paths fail during `validate()` before any GPU model loads.
-4. All arms share the same videos, VLM, prompts, top-k list and seed.
-5. No YAML files exist in the repository; `requirements.txt` does not list `pyyaml`.
+1. `python -m src.main --dataset vsi --method all --top-k 8 16 32 --max-videos 5`
+   runs and writes `results.csv`
+2. All 9 KFS methods × both pipelines × top-k `[8, 16, 32]` supported
+3. Missing dataset paths fail during `validate()` before any GPU model loads
+4. SQLite database created with `features` column populated

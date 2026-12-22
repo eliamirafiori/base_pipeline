@@ -7,9 +7,8 @@ import numpy as np
 from PIL import Image
 import torch
 
-from src import answering, datasets, kfs, main as main_module
-from src import pipeline as pipeline_module
-from src.main import bootstrap_ci, parse_args
+from src import datasets, kfs, db, clip, llm, evaluate
+from src.main import parse_args
 
 
 def _args(**overrides):
@@ -21,14 +20,8 @@ def _args(**overrides):
         clip_device="cpu",
         top_k=[8, 16, 32],
         max_frames=None,
-        batch_size=32,
-        retrieval="topk",
-        diversity_weight=0.25,
-        nms_sim_thresh=0.90,
-        nms_min_gap=0.0,
-        decision_max_frames=16,
-        answer_max_frames=8,
         seed=42,
+        out="/tmp/test_runs",
     )
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -90,7 +83,7 @@ def test_frame_source(tmp_path):
 def test_cli_flags():
     default = parse_args([])
     assert default.method is None
-    assert default.pipeline == "both"
+    assert default.pipeline == "topk"
     assert default.top_k == [8, 16, 32]
     custom = parse_args(["--method", "farneback", "--pipeline", "topk", "--top-k", "8", "16"])
     assert custom.method == ["farneback"]
@@ -98,9 +91,35 @@ def test_cli_flags():
     assert custom.top_k == [8, 16]
 
 
-def test_bootstrap_ci():
-    low, high = bootstrap_ci([0.0, 1.0, 1.0, 0.0], seed=1, samples=500)
-    assert 0.0 <= low <= high <= 1.0
+def test_scorers():
+    assert datasets.score_multiple_choice("B", "b", ["A", "B"]) == 1.0
+    assert datasets.score_multiple_choice("C", "b", ["A", "B"]) == 0.0
+    assert datasets.score_numerical_mra("5", "5") == 1.0
+    assert datasets.score_numerical_mra("100", "5") == 0.0
+    assert datasets.score_token_f1("a red table", ["red table"]) > 0.7
+    assert datasets.score_temporal_hit([{"timestamp": 2.0}], (1.0, 3.0)) == 1.0
+    assert datasets.score_temporal_hit([{"timestamp": 9.0}], (1.0, 3.0)) == 0.0
+
+
+def test_db_save_and_load(tmp_path):
+    db_path = tmp_path / "test.db"
+    conn = db.connect(str(db_path))
+    features = np.random.randn(512).astype(np.float32)
+    db.save_frame(
+        conn,
+        video_id="v1",
+        frame_idx=0,
+        timestamp=0.0,
+        image_path="",
+        kfs_method="uniform",
+        sharpness=10.0,
+        trigger_score=0.5,
+        features=features,
+    )
+    rows = db.load_frames(conn, "v1", "uniform")
+    assert len(rows) == 1
+    assert rows[0]["frame_idx"] == 0
+    assert np.allclose(rows[0]["features"], features)
 
 
 def test_adapter_normalization(tmp_path):
@@ -137,171 +156,3 @@ def test_adapter_normalization(tmp_path):
     (tmp_path / "scene1.mp4").unlink()
     ok, issues = datasets.validate(records=records)
     assert not ok and "missing" in " ".join(issues)
-
-
-def test_scorers():
-    assert datasets.score_multiple_choice("B", "b", ["A", "B"]) == 1.0
-    assert datasets.score_multiple_choice("C", "b", ["A", "B"]) == 0.0
-    assert datasets.score_numerical_mra("5", "5") == 1.0
-    assert datasets.score_numerical_mra("100", "5") == 0.0
-    assert datasets.score_token_f1("a red table", ["red table"]) > 0.7
-    assert datasets.score_temporal_hit([{"timestamp": 2.0}], (1.0, 3.0)) == 1.0
-    assert datasets.score_temporal_hit([{"timestamp": 9.0}], (1.0, 3.0)) == 0.0
-
-
-class _FakeBatch(dict):
-    def to(self, device, dtype=None):
-        return self
-
-
-class _FakeCLIPProcessor:
-    def __call__(self, images=None, text=None, return_tensors=None, **kwargs):
-        if images is not None:
-            return _FakeBatch(pixel_values=torch.ones(len(images), 3, 8, 8))
-        size = len(text or [])
-        return _FakeBatch(
-            input_ids=torch.ones(size, 4, dtype=torch.long),
-            attention_mask=torch.ones(size, 4, dtype=torch.long),
-        )
-
-
-class _FakeCLIP:
-    def get_image_features(self, pixel_values):
-        return torch.ones(pixel_values.shape[0], 8)
-
-    def get_text_features(self, input_ids, attention_mask):
-        return torch.ones(input_ids.shape[0], 8)
-
-
-class _FakeTokenizer:
-    def encode(self, text, add_special_tokens=False):
-        return [1] if text.lower() == "yes" else [2]
-
-
-class _FakeVLMProcessor:
-    tokenizer = _FakeTokenizer()
-
-    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
-        return "prompt"
-
-    def __call__(self, text=None, images=None, return_tensors=None, **kwargs):
-        batch = _FakeBatch(input_ids=torch.ones(len(text), 4, dtype=torch.long))
-        batch["attention_mask"] = torch.ones(len(text), 4, dtype=torch.long)
-        return batch
-
-
-class _FakeVLM:
-    def __call__(self, **inputs):
-        logits = torch.zeros(inputs["input_ids"].shape[0], 4, 3)
-        logits[:, :, 0] = 5.0
-        return type("Output", (), {"logits": logits})()
-
-
-def test_pipeline_ordering_and_stub_answer(tmp_path, monkeypatch):
-    source = _synthetic_frames(tmp_path, count=4)
-    args = _args(top_k=[2], method="uniform")
-    clip_bundle = {
-        "model": _FakeCLIP(),
-        "processor": _FakeCLIPProcessor(),
-        "device": "cpu",
-        "dtype": torch.float32,
-    }
-    vlm_bundle = {
-        "model_id": "stub",
-        "model": _FakeVLM(),
-        "processor": _FakeVLMProcessor(),
-        "device": "cpu",
-        "dtype": torch.float32,
-    }
-    monkeypatch.setattr(
-        pipeline_module, "get_clip", lambda model_id, device="auto": clip_bundle
-    )
-    monkeypatch.setattr(pipeline_module, "get_vlm", lambda model_id=None: vlm_bundle)
-    monkeypatch.setattr(answering, "ask_vlm", lambda *args, **kwargs: "A")
-
-    record = datasets.Record(
-        id="q1",
-        dataset="vsi",
-        scene_name="synthetic",
-        question_type="mc",
-        question="Which one?",
-        options=["A", "B", "C", "D"],
-        ground_truth="a",
-        extra_answers=[],
-        gt_window=None,
-        task_type="mc",
-    )
-    for name in ("topk", "decision"):
-        pipe = pipeline_module.Pipeline(name, args)
-        state = {
-            "records": [record],
-            "video_source": source,
-            "args": args,
-            "method": "uniform",
-            "method_params": {"step": 2},
-        }
-        pipe.run(state)
-        assert len(state["ranked_indices"][0]) == 2
-        assert state["score_matrix"].shape == (1, 2)
-        assert state["predictions"] == ["A"]
-        assert state["eval_results"][0][2] == 1.0
-        if name == "topk":
-            assert state["diversity"] >= 0.0
-
-
-def test_main_end_to_end(tmp_path, monkeypatch):
-    """Full CLI loop with stubbed models: verifies every output file is written."""
-    (tmp_path / "video").mkdir()
-    source = _synthetic_frames(tmp_path / "video", count=4)
-    record = datasets.Record(
-        id="q1",
-        dataset="vsi",
-        scene_name="synthetic",
-        question_type="mc",
-        question="Which one?",
-        options=["A", "B", "C", "D"],
-        ground_truth="a",
-        extra_answers=[],
-        gt_window=None,
-        task_type="mc",
-    )
-    records = datasets.RecordList(
-        [record], lambda target_scenes=None: iter([("synthetic", source)])
-    )
-    clip_bundle = {
-        "model": _FakeCLIP(),
-        "processor": _FakeCLIPProcessor(),
-        "device": "cpu",
-        "dtype": torch.float32,
-    }
-    vlm_bundle = {
-        "model_id": "stub",
-        "model": _FakeVLM(),
-        "processor": _FakeVLMProcessor(),
-        "device": "cpu",
-        "dtype": torch.float32,
-    }
-    monkeypatch.setattr(main_module.datasets, "validate", lambda *a, **kw: (True, []))
-    monkeypatch.setattr(main_module.datasets, "load_records", lambda *a, **kw: records)
-    monkeypatch.setattr(
-        pipeline_module, "get_clip", lambda model_id, device="auto": clip_bundle
-    )
-    monkeypatch.setattr(pipeline_module, "get_vlm", lambda model_id=None: vlm_bundle)
-    monkeypatch.setattr(answering, "ask_vlm", lambda *a, **kw: "A")
-
-    out_root = tmp_path / "runs"
-    code = main_module.main(
-        [
-            "--method", "uniform", "--pipeline", "both", "--top-k", "2",
-            "--max-videos", "1", "--out", str(out_root),
-        ]
-    )
-    assert code == 0
-    run_dir = next(out_root.iterdir())
-    for name in (
-        "report.md", "summary.csv", "summary.json", "per_question.jsonl",
-        "per_category.csv",
-    ):
-        assert (run_dir / name).is_file(), name
-    assert len(list((run_dir / "score_matrices").glob("*.npz"))) == 2
-    assert (run_dir / "summary.csv").read_text().count("\n") == 3
