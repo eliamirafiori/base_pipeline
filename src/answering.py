@@ -17,7 +17,7 @@ from transformers import AutoModelForCausalLM, AutoModelForVision2Seq, AutoProce
 DEFAULT_VLM = "Qwen/Qwen2-VL-2B-Instruct"
 
 # Controlled frame/pixel budgets. Keep identical across all arms.
-# On small GPUs, lower these via config/env; on A100 the defaults are safe.
+# On small GPUs, lower these via env; on A100 the defaults are safe.
 MIN_PIXELS = int(os.environ.get("VLM_MIN_PIXELS", 256 * 28 * 28))
 MAX_PIXELS = int(os.environ.get("VLM_MAX_PIXELS", 384 * 28 * 28))
 MAX_ANSWER_FRAMES = int(os.environ.get("VLM_MAX_FRAMES", 8))
@@ -63,15 +63,21 @@ def load_vlm(model_id=DEFAULT_VLM):
     candidates = []
     if "qwen2_vl" in model_type or "qwen2-2vl" in model_type:
         candidates.append(("Qwen2VLForConditionalGeneration", None))
-    for name in ("Qwen2_5_VLForConditionalGeneration", "AutoModelForImageTextToText",
-                 "AutoModelForMultimodalLM", "AutoModelForVision2Seq",
-                 "AutoModelForCausalLM"):
+    for name in (
+        "Qwen2_5_VLForConditionalGeneration",
+        "AutoModelForImageTextToText",
+        "AutoModelForMultimodalLM",
+        "AutoModelForVision2Seq",
+        "AutoModelForCausalLM",
+    ):
         factory = getattr(transformers, name, None)
-        if factory is not None and factory not in (AutoModelForVision2Seq, AutoModelForCausalLM):
+        if factory is not None and factory not in (
+            AutoModelForVision2Seq,
+            AutoModelForCausalLM,
+        ):
             candidates.append((name, factory))
     candidates.extend(
-        [("AutoModelForVision2Seq", AutoModelForVision2Seq),
-         ("AutoModelForCausalLM", AutoModelForCausalLM)]
+        [("AutoModelForVision2Seq", AutoModelForVision2Seq), ("AutoModelForCausalLM", AutoModelForCausalLM)]
     )
 
     errors = []

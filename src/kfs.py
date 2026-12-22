@@ -30,7 +30,7 @@ class Frame:
 
     @property
     def frame(self):
-        """Legacy field name for the PIL image (see REQUIREMENTS §5)."""
+        """Legacy field name for the PIL image."""
         return self.image
 
 
@@ -80,7 +80,7 @@ class KFSMethod(ABC):
 
 
 # ---------------------------------------------------------------------------
-# Classic methods (algorithm bodies preserved from methods.py / cascade.py)
+# Classic methods (algorithm bodies preserved from legacy methods.py / cascade.py)
 # ---------------------------------------------------------------------------
 class UniformSamplingMethod(KFSMethod):
     """Reference baseline: pick every N-th frame."""
@@ -175,7 +175,7 @@ class LocalDescriptorMethod(KFSMethod):
         self.orb = cv2.ORB_create(nfeatures=n_features)
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
 
-    def extract_features(self, frame: np.ndarray) -> Tuple[list, np.ndarray]:
+    def extract_features(self, frame: np.ndarray) -> Tuple[List, np.ndarray]:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         return self.orb.detectAndCompute(gray, None)
 
@@ -212,10 +212,10 @@ class LucasKanadeOpticalFlowMethod(KFSMethod):
             maxLevel=3,
             criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
         )
-        self.prev_gray = None
-        self.anchor_pts = None
-        self.curr_pts = None
-        self.initial_pt_count = 1
+        self.prev_gray: np.ndarray | None = None
+        self.anchor_pts: np.ndarray | None = None
+        self.curr_pts: np.ndarray | None = None
+        self.initial_pt_count: int = 1
 
     def extract_features(self, frame: np.ndarray) -> np.ndarray:
         return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -262,8 +262,8 @@ class FarnebackOpticalFlowMethod(KFSMethod):
     ):
         super().__init__("Optical Flow (Dense Farneback)", threshold)
         self.grid_size = grid_size
-        self.prev_small_gray = None
-        self.accum_flow = None
+        self.prev_small_gray: np.ndarray | None = None
+        self.accum_flow: np.ndarray | None = None
 
     def extract_features(self, frame: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -442,7 +442,9 @@ class EgoMotionAndCascadeKFS(KFSMethod):
         elif radial < -0.20:
             actions.append("MOVING BACKWARD")
         if abs(cam_vx) > 0.40 and abs(cam_vx) > abs(cam_vy) * 1.15:
-            actions.append("TURNING/MOVING RIGHT" if cam_vx > 0 else "TURNING/MOVING LEFT")
+            actions.append(
+                "TURNING/MOVING RIGHT" if cam_vx > 0 else "TURNING/MOVING LEFT"
+            )
         elif abs(cam_vy) > 0.40:
             actions.append("PITCHING DOWN" if cam_vy > 0 else "PITCHING UP")
         return " + ".join(actions) if actions else "MICRO-MOTION"
@@ -464,7 +466,9 @@ class EgoMotionAndCascadeKFS(KFSMethod):
             self.ref_orb_des = feat["orb_des"]
             self.ref_orb_kp_count = feat["orb_kp_count"]
         else:
-            kp, des = self.orb.detectAndCompute(self._get_verify_gray(feat["gray"]), None)
+            kp, des = self.orb.detectAndCompute(
+                self._get_verify_gray(feat["gray"]), None
+            )
             self.ref_orb_des = des
             self.ref_orb_kp_count = len(kp) if kp else 1
         if feat_curr is None:
@@ -593,7 +597,9 @@ def _jsonable(value):
 def build_method(method_id: str, params: dict | None = None) -> KFSMethod:
     """Create a KFS method from its id and optional parameter overrides."""
     if method_id not in KFS_METHODS:
-        raise ValueError(f"Unknown KFS method '{method_id}'. Choose {list(KFS_METHODS)}")
+        raise ValueError(
+            f"Unknown KFS method '{method_id}'. Choose {list(KFS_METHODS)}"
+        )
     values = dict(DEFAULT_PARAMS.get(method_id, {}))
     values.update(params or {})
     method = KFS_METHODS[method_id](**values)

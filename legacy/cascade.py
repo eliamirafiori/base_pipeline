@@ -1,6 +1,6 @@
 import cv2
 import numpy as np
-from base import KFSMethod
+from legacy.base import KFSMethod
 
 
 class EgoMotionAndCascadeKFS(KFSMethod):

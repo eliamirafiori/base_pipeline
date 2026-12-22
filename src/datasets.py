@@ -200,7 +200,9 @@ def _load_openeqa(
                     task_type="open_qa",
                 )
             )
-        root = Path(frames_dir or os.environ.get("OPENEQA_FRAMES_DIR", "./data/frames"))
+        root = Path(
+            frames_dir or os.environ.get("OPENEQA_FRAMES_DIR", "./data/frames")
+        )
 
         def iter_videos(target_scenes=None):
             scenes = sorted(
@@ -233,7 +235,9 @@ def _load_openeqa(
                 question=str(row["question"]),
                 options=None,
                 ground_truth=str(row["answer"]).strip(),
-                extra_answers=[str(a).strip() for a in row.get("extra_answers") or []],
+                extra_answers=[
+                    str(a).strip() for a in (row.get("extra_answers") or [])
+                ],
                 gt_window=None,
                 task_type="open_qa",
             )
@@ -259,7 +263,9 @@ def _load_ego4d_nlq(annotations_path=None, clips_dir=None, split=None):
     ann_path = annotations_path or os.environ.get(
         "EGO4D_NLQ_JSON", "./data/nlq_val_v2.json"
     )
-    clip_root = Path(clips_dir or os.environ.get("EGO4D_CLIPS_DIR", "./data/ego4d_clips"))
+    clip_root = Path(
+        clips_dir or os.environ.get("EGO4D_CLIPS_DIR", "./data/ego4d_clips")
+    )
     with open(ann_path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
 
@@ -349,7 +355,9 @@ def _load_generic(dataset_name, cfg):
         extra = value(row, "extra_answers", [])
         if isinstance(extra, str):
             extra = [part.strip() for part in extra.split("|") if part.strip()]
-        scene = str(value(row, "video_id", value(row, "scene_name", "unknown")))
+        scene = str(
+            value(row, "video_id", value(row, "scene_name", "unknown"))
+        )
         records.append(
             Record(
                 id=str(value(row, "id", idx)),
@@ -373,8 +381,7 @@ def _load_generic(dataset_name, cfg):
         )
         for scene in scenes:
             candidates = [
-                video_root / f"{scene}{ext}"
-                for ext in (".mp4", ".mkv", ".avi")
+                video_root / f"{scene}{ext}" for ext in (".mp4", ".mkv", ".avi")
             ]
             candidates.append(video_root / scene)
             for candidate in candidates:
@@ -463,7 +470,9 @@ def validate(dataset_name="vsi", config=None, split=None, max_videos=None, recor
     if max_videos is not None:
         scenes = scenes[:max_videos]
     if not hasattr(records, "video_iterator"):
-        issues.append("records have no video_iterator; pass records from load_records()")
+        issues.append(
+            "records have no video_iterator; pass records from load_records()"
+        )
         return False, issues
     found = set()
     for scene, source in iter_videos(records=records, target_scenes=set(scenes)):

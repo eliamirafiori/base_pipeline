@@ -110,7 +110,9 @@ class EmbedBlock(Block):
     @torch.no_grad()
     def encode_frames(bundle, frames, batch_size=32):
         if not frames:
-            return torch.empty((0, 512), device=bundle["device"], dtype=bundle["dtype"])
+            return torch.empty(
+                (0, 512), device=bundle["device"], dtype=bundle["dtype"]
+            )
         chunks = []
         for start in range(0, len(frames), batch_size):
             images = [item.image for item in frames[start : start + batch_size]]
@@ -125,7 +127,9 @@ class EmbedBlock(Block):
     @torch.no_grad()
     def encode_text(bundle, questions):
         if not questions:
-            return torch.empty((0, 512), device=bundle["device"], dtype=bundle["dtype"])
+            return torch.empty(
+                (0, 512), device=bundle["device"], dtype=bundle["dtype"]
+            )
         inputs = bundle["processor"](
             text=questions, return_tensors="pt", padding=True, truncation=True
         ).to(bundle["device"])
@@ -408,7 +412,9 @@ class Pipeline:
 
     def __init__(self, selection, args):
         if selection not in PIPELINES:
-            raise ValueError(f"Unknown pipeline '{selection}'. Choose {list(PIPELINES)}")
+            raise ValueError(
+                f"Unknown pipeline '{selection}'. Choose {list(PIPELINES)}"
+            )
         self.selection = selection
         self.args = args
         self.blocks = [BLOCKS[name]() for name in PIPELINES[selection]]

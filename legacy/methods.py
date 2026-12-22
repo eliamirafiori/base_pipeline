@@ -2,7 +2,7 @@ from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
-from base import KFSMethod
+from legacy.base import KFSMethod
 
 
 class FourierMethod(KFSMethod):

@@ -17,10 +17,10 @@ from transformers import (
     CLIPProcessor,
 )
 
-from base import UniformSamplingMethod
-from cascade import EgoMotionAndCascadeKFS
-from datasets_kfs import evaluate_record, iter_video_frames, load_benchmark
-from methods import (
+from legacy.base import UniformSamplingMethod
+from legacy.cascade import EgoMotionAndCascadeKFS
+from legacy.datasets_kfs import evaluate_record, iter_video_frames, load_benchmark
+from legacy.methods import (
     ColorHistogramMethod,
     FarnebackOpticalFlowMethod,
     FourierMethod,
