@@ -41,8 +41,10 @@ def load_processor(model_id):
     try:
         return AutoProcessor.from_pretrained(
             model_id,
-            min_pixels=MIN_PIXELS,
-            max_pixels=MAX_PIXELS,
+            size={
+                "longest_edge": int(MAX_PIXELS ** 0.5),
+                "shortest_edge": int(MIN_PIXELS ** 0.5),
+            },
             trust_remote_code=True,
         )
     except Exception:
@@ -91,7 +93,7 @@ def load_vlm(model_id=DEFAULT_VLM):
         if factory is None:
             errors.append(f"{name}: unavailable in this Transformers version")
             continue
-        kwargs = {"torch_dtype": dtype, "trust_remote_code": True}
+        kwargs = {"dtype": dtype, "trust_remote_code": True}
         if eager:
             kwargs["attn_implementation"] = "eager"
         try:

@@ -22,7 +22,7 @@ def get_clip(model_id=DEFAULT_CLIP, device="auto"):
     if key not in _MODELS:
         dtype = torch.float16 if device == "cuda" else torch.float32
         processor = CLIPProcessor.from_pretrained(model_id)
-        model = CLIPModel.from_pretrained(model_id, torch_dtype=dtype).to(device)
+        model = CLIPModel.from_pretrained(model_id, dtype=dtype).to(device)
         model.eval()
         _MODELS[key] = {
             "model": model,
