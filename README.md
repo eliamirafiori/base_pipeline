@@ -1,70 +1,77 @@
-# KFS baseline evaluation
+# KFS evaluation system (ICCV 2027)
 
-Simple baseline for testing all classic Key Frame Selection (KFS) methods with
-both keyframe-selection pipelines. Follows `DESIGN.md`; `src/test_kfs_topk.py`
-and `src/test_kfs_jev.py` are the legacy reference.
+Flat, readable evaluation system for testing Key Frame Selection (KFS) methods,
+pipelines, and datasets. Designed to be understood in 5 minutes.
 
-## Layout
+## File layout
 
-- `src/kfs.py` — 9 classic KFS methods + `perform_kfs()`
-- `src/answering.py` — VLM loader, prompts, `ask_vlm()`
-- `src/datasets.py` — `Record`, dataset adapters, validation, scorers
-- `src/download.py` — dataset download/preflight helper
-- `src/pipeline.py` — `topk` and `decision` pipelines
-- `src/main.py` — flag-driven baseline runner
-- `scripts/download_datasets.sh`, `scripts/install_cluster.sh`
+```
+src/
+  kfs.py          # 9 classic KFS methods (select video -> keyframes)
+  datasets.py     # Record, VSI adapter, validate(), scorers
+  db.py           # SQLite: frames table with CLIP `features` column
+  clip.py         # CLIP loader, encode frames/questions
+  llm.py          # Qwen2-VL loader, ask_vlm()
+  evaluate.py     # run_one(video, method, top_k) -> score + metrics
+  main.py         # CLI: --method, --pipeline, --top-k, --max-videos, ...
+```
 
-## Install (pip, cluster/A100)
+Legacy reference (untouched): `src/base.py`, `src/methods.py`, `src/cascade.py`,
+`src/datasets_kfs.py`.
+
+## Install
 
 ```bash
 python -m pip install -r requirements.txt
-# or: bash scripts/install_cluster.sh
 ```
 
-## Download / prepare datasets
+## Download datasets
 
 ```bash
+# VSI-Bench (annotations + videos)
 bash scripts/download_datasets.sh --dataset vsi --dry-run
-bash scripts/download_datasets.sh --dataset vsi            # annotations
-bash scripts/download_datasets.sh --dataset vsi --videos   # + video archives
-bash scripts/download_datasets.sh --all --dry-run          # expected paths
-```
+bash scripts/download_datasets.sh --dataset vsi --videos
 
-Env vars: `HF_HOME`, `VSI_CACHE_DIR`, `OPENEQA_JSON`, `OPENEQA_FRAMES_DIR`,
-`EGO4D_NLQ_JSON`, `EGO4D_CLIPS_DIR`, `DATA_ROOT`.
+# Other datasets (report expected local paths)
+bash scripts/download_datasets.sh --dataset openeqa --dry-run
+bash scripts/download_datasets.sh --dataset ego4d_nlq --dry-run
+bash scripts/download_datasets.sh --dataset hd_epic --dry-run
+bash scripts/download_datasets.sh --dataset castle --dry-run
+```
 
 ## Run the baseline
 
 ```bash
-# All 9 KFS methods x both pipelines x top-k [8, 16, 32]
-python -m src.main
+# All 9 KFS methods x top-k [8, 16, 32] on 5 VSI videos
+python -m src.main --dataset vsi --method all --top-k 8 16 32 --max-videos 5
 
-# Select methods, pipeline and top-k budgets with flags
-python -m src.main --method farneback --pipeline topk --top-k 8 16 32
-python -m src.main --method uniform --method cascade --pipeline decision --max-videos 5
+# Single method, single top-k
+python -m src.main --dataset vsi --method farneback --top-k 16
 
-# Non-VSI datasets (annotations passed as flags)
-python -m src.main --dataset openeqa --annotations data/open-eqa-v0.json --frames-dir data/frames
+# Multiple specific methods
+python -m src.main --method uniform --method cascade --max-videos 10
+
+# Reduce pixel/frame budget for small GPUs
+VLM_MIN_PIXELS=50176 VLM_MAX_PIXELS=50176 python -m src.main \
+  --dataset vsi --method uniform --top-k 8 --max-videos 1 \
+  --clip-device cpu --answer-max-frames 2
 ```
-
-Useful flags: `--dataset`, `--vsi-config`, `--max-videos`, `--max-frames` (Stage-1
-keyframe cap), `--vlm`, `--clip`, `--clip-device`, `--retrieval {topk,mmr,nms}`,
-`--batch-size`, `--decision-max-frames`, `--answer-max-frames`, `--seed`, `--out`.
-On a small GPU, lower `VLM_MIN_PIXELS`/`VLM_MAX_PIXELS` and frame/batch flags;
-default budgets target an A100.
 
 ## Outputs
 
 Each run writes `runs/<timestamp>/`:
 
-- `report.md` — setup, results table with 95% bootstrap CIs, per-category accuracy
-- `summary.csv` — one row per KFS method / pipeline / top-k
-- `summary.json`, `per_question.jsonl`, `per_category.csv`
-- `score_matrices/*.npz` — Stage-2 `Q x N` relevance/similarity scores for
-  training a learnable KFS method later
+- `results.csv` — one row per (method, top_k, video_id, question_id)
+  Columns: `method, top_k, video_id, question_id, accuracy, avg_kfs,
+  keep_pct, ms_per_frame, diversity, runtime_sec`
+- `features.db` — SQLite database with per-frame CLIP embeddings
 
-## Checks
+## Run tests
 
 ```bash
-python -m pytest tests/ -q   # CPU-only, includes legacy Stage-1 regression check
+python -m pytest tests/ -q
 ```
+
+## No YAML
+
+There are no YAML config files anywhere. All configuration is via CLI flags.

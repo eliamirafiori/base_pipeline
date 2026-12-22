@@ -9,11 +9,9 @@ import os
 import numpy as np
 import torch
 import transformers
-from transformers import (
-    AutoModelForCausalLM,
-    AutoModelForVision2Seq,
-    AutoProcessor,
-)
+from transformers import AutoModelForCausalLM, AutoProcessor
+
+AutoModelForVision2Seq = getattr(transformers, "AutoModelForVision2Seq", None)
 
 DEFAULT_VLM = "Qwen/Qwen2-VL-2B-Instruct"
 
