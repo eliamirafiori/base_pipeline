@@ -210,5 +210,107 @@ def read_results(csv_path: str, sort_by: str = "accuracy", ascending: bool = Fal
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Utility: summarize results.csv by method (averaging across videos/questions)
+# ---------------------------------------------------------------------------
+# Metrics that should be averaged (numeric columns to aggregate)
+_NUMERIC_COLS = ["accuracy", "avg_kfs", "keep_pct", "ms_per_frame", "diversity", "runtime_sec"]
+
+
+def summarize_results(csv_path: str, sort_by: str = "accuracy", ascending: bool = False,
+                      group_by: str = "method"):
+    """Read results.csv and print an averaged table grouped by method.
+
+    Each row in results.csv is one (video, method, top_k, question) result.
+    This function averages all metrics per method (and optionally per top_k)
+    so you can compare how each KFS method helps the VLM answer questions.
+
+    Args:
+        csv_path: Path to a results.csv file produced by a run.
+        sort_by: Column name to sort the summary by (default: "accuracy").
+        ascending: If True, sort ascending; otherwise descending.
+        group_by: Column to group by (default: "method").  Use "method" to
+            compare KFS methods overall, or "method,top_k" to compare
+            method x top_k combinations.
+    """
+    from collections import defaultdict
+
+    path = Path(csv_path)
+    if not path.exists():
+        print(f"[summarize_results] File not found: {csv_path}")
+        return 1
+
+    rows = []
+    with open(path, newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = reader.fieldnames or []
+        for r in reader:
+            rows.append(r)
+
+    if not rows:
+        print("[summarize_results] No rows found.")
+        return 1
+
+    # Parse group_by (can be a single column or comma-separated list)
+    group_cols = [c.strip() for c in group_by.split(",")]
+
+    # Group rows and aggregate numeric columns
+    groups = defaultdict(list)
+    for r in rows:
+        key = tuple(r.get(c, "") for c in group_cols)
+        groups[key].append(r)
+
+    # Build summary rows
+    summary_rows = []
+    for key, group_rows in groups.items():
+        n = len(group_rows)
+        agg = {}
+        for i, col in enumerate(group_cols):
+            agg[col] = key[i]
+        for col in _NUMERIC_COLS:
+            vals = [float(r[col]) for r in group_rows if col in r and r[col] != ""]
+            agg[col] = sum(vals) / len(vals) if vals else 0.0
+        agg["n_questions"] = n
+        summary_rows.append(agg)
+
+    # Sort
+    try:
+        summary_rows.sort(key=lambda r: float(r[sort_by]), reverse=not ascending)
+    except (ValueError, KeyError):
+        print(f"[summarize_results] Cannot sort by '{sort_by}'. Using file order.")
+
+    # Determine columns to display
+    display_cols = list(group_cols) + ["n_questions"] + _NUMERIC_COLS
+    header_cells = {col: f"{col}{_arrow(col)}" for col in display_cols}
+
+    # Compute column widths
+    widths = {col: len(str(col)) for col in display_cols}
+    for r in summary_rows:
+        for col in display_cols:
+            widths[col] = max(widths[col], len(str(r.get(col, ""))))
+
+    def fmt_row(cells):
+        return " | ".join(str(cells[col]).ljust(widths[col]) for col in display_cols)
+
+    # Print
+    group_desc = " + ".join(group_cols)
+    print(f"\nSummary by {group_desc}: {path}  ({len(rows)} individual results, "
+          f"{len(summary_rows)} groups)")
+    print(fmt_row(header_cells))
+    print("-" * len(fmt_row({col: "-" * widths[col] for col in display_cols})))
+    for r in summary_rows:
+        print(fmt_row(r))
+    print()
+
+    # Highlight best method
+    if sort_by in _NUMERIC_COLS and summary_rows:
+        best = summary_rows[0] if not ascending else summary_rows[-1]
+        direction = _arrow(sort_by).strip()
+        print(f"Best {group_desc} by {sort_by}{direction}: "
+              f"{' + '.join(str(best[c]) for c in group_cols)} "
+              f"({sort_by}={best[sort_by]:.4f}, n={best['n_questions']})")
+    return 0
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

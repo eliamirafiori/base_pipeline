@@ -25,7 +25,7 @@
 ## 3. Dependency shape
 
 ```
-kfs.py      datasets.py     clip.py       llm.py
+kfs.py      datasets.py     db.py         llm.py
    \            |               |            |
     \___________|_______________|____________/
                          |
@@ -34,7 +34,7 @@ kfs.py      datasets.py     clip.py       llm.py
                       main.py
 ```
 
-`kfs.py`, `datasets.py`, `clip.py`, `llm.py` do not import each other.
+`kfs.py`, `datasets.py`, `db.py`, `llm.py` do not import each other.
 `evaluate.py` imports all four. `main.py` imports `evaluate.py` and `datasets.py`.
 
 ## 4. Experiment flow (linear)
@@ -47,10 +47,14 @@ for video in load_dataset():
         for question in video.questions:
             top_k_ids = clip_top_k(db, question, k)     # Stage 2: cosine similarity
             frames = db.load(top_k_ids)
-            answer = llm.ask(frames, question, options) # Stage 3: Qwen
+            answer = llm.ask(frames, question, options) # Stage 3: VLM answers
             score = scorer(answer, question)            # Stage 4: metric
-            log_to_csv(...)
+            log_result(...)
+        flush_db(video_id, kfs_method)                  # Stage 5: clean slate
 ```
+
+CLIP does Stage 2 (cosine similarity selection), the VLM does Stage 3 (answering).
+DB is flushed between KFS methods to prevent contamination.
 
 ## 5. CLI flags
 
@@ -82,7 +86,8 @@ Flags: `--dataset`, `--method` (repeatable/`all`), `--pipeline`,
 | diversity | 1 - mean off-diagonal cosine similarity |
 | runtime_sec | End-to-end seconds per video |
 
-SQLite database: `runs/<session_id>/features.db` with `frames` table.
+SQLite database: `runs/<session_id>/features.db` with `frames` table
+(frame metadata, no CLIP embeddings needed for VLM-driven selection).
 
 ## 7. Environment
 

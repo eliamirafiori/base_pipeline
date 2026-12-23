@@ -27,8 +27,9 @@ Only Pipeline 1 is implemented initially:
   1. KFS method samples keyframes from video (question-agnostic, Stage 1)
   2. CLIP embeds each keyframe → stored in SQLite with `features` column
   3. CLIP embeds the question → cosine similarity vs all frame vectors → Top-K
-  4. Qwen answers using Top-K frames + question + options
+  4. Qwen answers using exactly those Top-K frames + question + options
   5. Score answer → log to CSV
+  6. DB flushed after each (video, method) — clean slate for next KFS method
 
 Pipeline 2 (Decision model, VLM Yes/No per frame) can be added later as a
 simple alternative Stage 2.
@@ -59,11 +60,10 @@ trigger_score, features (BLOB: CLIP embedding)`
 - One row per selected keyframe per video per KFS method
 
 ### FR-3 — Pipeline (CLIP Top-K)
-- CLIP encodes frames and questions
-- Cosine similarity ranks frames per question
-- Top-K selection → Qwen answers
-- Qwen answers cached per (question_id, sorted selected indices)
-
+- CLIP encodes frames and questions once per (video, method) for frames, per question for questions
+- Cosine similarity ranks frames per question → Top-K selection
+- Qwen answers using exactly the selected Top-K frames — no extra downsampling
+- DB flushed after each (video, method) — zero contamination between KFS methods
 ### FR-4 — Datasets
 - VSI-Bench adapter first (setup, validate, load_records, iter_videos)
 - OpenEQA, HD-EPIC, Ego4D, Castle added later

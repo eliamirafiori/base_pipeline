@@ -90,13 +90,29 @@ Each run writes `runs/<session_id>/`:
   Columns: `session_id, method, top_k, video_id, question_id, accuracy,
   avg_kfs, keep_pct, ms_per_frame, diversity, runtime_sec`
 - `features.db` — SQLite database with per-frame CLIP embeddings
-  (linked via `video_id` + `kfs_method`)
+  (linked via `video_id` + `kfs_method`, flushed between KFS methods)
 
 ## Run tests
 
 ```bash
 python -m pytest tests/ -q
 ```
+
+## Analyze results
+
+Two utility functions are available in `src/main.py`:
+
+```bash
+# Print individual results sorted by a metric
+python -c "from src.main import read_results; read_results('runs/<session_id>/results.csv')"
+python -c "from src.main import read_results; read_results('runs/<session_id>/results.csv', sort_by='runtime_sec', ascending=True)"
+
+# Summarize by method (averages across videos/questions)
+python -c "from src.main import summarize_results; summarize_results('runs/<session_id>/results.csv')"
+python -c "from src.main import summarize_results; summarize_results('runs/<session_id>/results.csv', group_by='method,top_k')"
+```
+
+Column arrows: `↑` = higher is better, `↓` = lower is better.
 
 ## No YAML
 

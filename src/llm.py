@@ -140,16 +140,17 @@ def ask_vlm(bundle, frames, question, options=None, task_type="mc", max_frames=N
     """Ask the VLM using chronologically ordered key frames.
 
     ``frames`` is a list of objects with an ``image`` attribute (PIL.Image).
-    When more than ``max_frames`` are supplied they are downsampled with
-    ``numpy.linspace`` so the first and last frames are always kept.
+    They are expected to already be the Top-K selected frames (chronologically
+    ordered).  If more than ``max_frames`` are supplied, only the first
+    ``max_frames`` most-relevant frames are kept — no downsampling across the
+    full range, so the VLM never sees frames outside the Top-K selection.
     """
     prompt_text, max_tokens = build_prompt(question, options, task_type)
     if not frames or not prompt_text:
         return ""
     limit = max_frames or MAX_ANSWER_FRAMES
     if len(frames) > limit:
-        keep = np.linspace(0, len(frames) - 1, limit, dtype=int)
-        frames = [frames[index] for index in keep]
+        frames = frames[:limit]  # keep the most relevant ones, not linspace
 
     timestamps = ", ".join(f"{getattr(f, 'timestamp', 0.0)}s" for f in frames)
     text = f"Chronological video frames at timestamps [{timestamps}].\n{prompt_text}"
