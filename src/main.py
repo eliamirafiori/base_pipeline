@@ -6,6 +6,7 @@
 """
 
 import argparse
+import csv
 from datetime import datetime, timezone
 from pathlib import Path
 import random
@@ -123,6 +124,89 @@ def main(argv=None):
     db_conn.close()
 
     print(f"[done] {csv_path} and {db_path}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Utility: read results.csv and print an ordered table with directional arrows
+# ---------------------------------------------------------------------------
+# Arrow meaning:  ↑ = higher is better   ↓ = lower is better
+_METRIC_DIRECTION = {
+    "accuracy": True,      # higher = better
+    "avg_kfs": False,      # fewer keyframes = more efficient
+    "keep_pct": False,     # lower compression = better
+    "ms_per_frame": False, # lower = faster
+    "diversity": True,     # higher = more diverse viewpoints
+    "runtime_sec": False,  # lower = faster
+}
+
+
+def _arrow(col: str) -> str:
+    """Return an up/down arrow suffix for a metric column."""
+    if col in _METRIC_DIRECTION:
+        return " ↑" if _METRIC_DIRECTION[col] else " ↓"
+    return ""
+
+
+def read_results(csv_path: str, sort_by: str = "accuracy", ascending: bool = False, limit: int | None = None):
+    """Print results.csv as an ordered table with up/down arrows.
+
+    Args:
+        csv_path: Path to a results.csv file produced by a run.
+        sort_by: Column name to sort by (default: "accuracy").
+        ascending: If True, sort ascending; otherwise descending.
+        limit: Max number of rows to print (None = all).
+    """
+    path = Path(csv_path)
+    if not path.exists():
+        print(f"[read_results] File not found: {csv_path}")
+        return 1
+
+    rows = []
+    with open(path, newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = reader.fieldnames or []
+        for r in reader:
+            rows.append(r)
+
+    if not rows:
+        print("[read_results] No rows found.")
+        return 1
+
+    # Sort
+    try:
+        rows.sort(key=lambda r: float(r[sort_by]), reverse=not ascending)
+    except (ValueError, KeyError):
+        print(f"[read_results] Cannot sort by '{sort_by}'. Using file order.")
+
+    if limit is not None:
+        rows = rows[:limit]
+
+    # Build header with arrows
+    header_cells = {col: f"{col}{_arrow(col)}" for col in fieldnames}
+
+    # Compute column widths
+    widths = {col: len(str(col)) for col in fieldnames}
+    for r in rows:
+        for col in fieldnames:
+            widths[col] = max(widths[col], len(str(r.get(col, ""))))
+
+    def fmt_row(cells):
+        return " | ".join(str(cells[col]).ljust(widths[col]) for col in fieldnames)
+
+    # Print
+    print(f"\nResults: {path}  ({len(rows)} rows)")
+    print(fmt_row(header_cells))
+    print("-" * len(fmt_row({col: "-" * widths[col] for col in fieldnames})))
+    for r in rows:
+        print(fmt_row(r))
+    print()
+
+    # Summary
+    accs = [float(r["accuracy"]) for r in rows if "accuracy" in r]
+    if accs:
+        print(f"Mean accuracy: {sum(accs) / len(accs):.4f}  "
+              f"(best: {max(accs):.4f}, worst: {min(accs):.4f})")
     return 0
 
 
