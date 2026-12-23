@@ -85,7 +85,7 @@ def main(argv=None):
     options = dataset_options(args)
     # Load records once; pass to validate() to avoid double dataset loading.
     records = datasets.load_records(args.dataset, options)
-    ok, issues = datasets.validate(dataset_name=args.dataset, options=options,
+    ok, issues = datasets.validate(dataset_name=args.dataset, config=options,
                                    max_videos=args.max_videos, records=records)
     if not ok:
         raise RuntimeError("dataset preflight failed: " + "; ".join(issues))
