@@ -47,13 +47,15 @@ for video in load_dataset():
         for question in video.questions:
             top_k_ids = clip_top_k(db, question, k)     # Stage 2: cosine similarity
             frames = db.load(top_k_ids)
-            answer = llm.ask(frames, question, options) # Stage 3: VLM answers
+            answer = llm.ask_with_meta(frames, question, options, frame_meta)  # Stage 3: VLM answers with frame metadata
             score = scorer(answer, question)            # Stage 4: metric
             log_result(...)
         flush_db(video_id, kfs_method)                  # Stage 5: clean slate
 ```
 
 CLIP does Stage 2 (cosine similarity selection), the VLM does Stage 3 (answering).
+The VLM prompt includes per-frame metadata (motion label, sharpness, trigger score, stage reached)
+so it can weight high-motion/high-saliency frames more heavily.
 DB is flushed between KFS methods to prevent contamination.
 
 ## 5. CLI flags
@@ -66,7 +68,11 @@ python -m src.main --method uniform --method cascade --max-videos 10
 
 Flags: `--dataset`, `--method` (repeatable/`all`), `--pipeline`,
 `--top-k` (default `8 16 32`), `--max-videos`, `--vlm`, `--clip`,
-`--seed`, `--out`.
+`--clip-device`, `--answer-max-frames`, `--kfs-params`, `--seed`, `--out`.
+
+- `--kfs-params`: JSON dict of per-method parameter overrides, e.g.
+  `--kfs-params '{"cascade": {"min_scene_change": 0.95, "min_flow_disp": 55.0}}'`
+  Applied via `kfs.build_method(method_id, params)`.
 
 ## 6. Outputs
 

@@ -565,7 +565,7 @@ KFS_METHODS = {
 
 # Default parameters used by the legacy benchmark; params can override any of them.
 DEFAULT_PARAMS = {
-    "uniform": {"step": 30},
+    "uniform": {"step": 60},
     "fourier": {"threshold": 0.55, "blur_thresh": 15.0},
     "pixel_intensity": {"threshold": 70.0},
     "color_histogram": {"threshold": 0.70, "grid_size": (2, 2)},

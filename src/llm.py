@@ -235,3 +235,100 @@ def ask_vlm(bundle, frames, question, options=None, task_type="mc", max_frames=N
     return processor.decode(
         output_ids[0, prompt_len:], skip_special_tokens=True
     ).strip()
+
+
+def ask_vlm_with_meta(
+    bundle,
+    frames,
+    question,
+    options=None,
+    task_type="mc",
+    frame_meta_text="",
+    max_frames=None,
+):
+    """Ask the VLM using chronologically ordered key frames with per-frame metadata.
+
+    Same as ``ask_vlm`` but additionally embeds per-frame metadata
+    (motion label, sharpness, trigger score) in the prompt so the VLM can
+    weight high-motion/high-saliency frames more heavily.
+
+    Args:
+        bundle: VLM bundle from ``load_vlm()``.
+        frames: List of Frame objects (chronologically ordered, Top-K selected).
+        question: Question string.
+        options: List of option strings (for MC).
+        task_type: One of "mc", "numerical", "open_qa", "temporal_grounding".
+        frame_meta_text: Multi-line string with per-frame metadata, e.g.
+            "[5] t=2.5s (motion=MOVING FORWARD, sharpness=45.2, trigger=0.150, stage=4)"
+        max_frames: Max frames to feed VLM (default: no effective limit).
+    """
+    if not frames:
+        return ""
+    limit = max_frames or MAX_ANSWER_FRAMES
+    if len(frames) > limit:
+        frames = frames[:limit]  # keep the most relevant ones, not linspace
+
+    timestamps = ", ".join(f"{getattr(f, 'timestamp', 0.0)}s" for f in frames)
+
+    # Build metadata section
+    meta_section = ""
+    if frame_meta_text:
+        meta_section = (
+            "Frame metadata (motion, sharpness, trigger score, stage reached):\n"
+            f"{frame_meta_text}\n\n"
+        )
+
+    if task_type == "mc" and options:
+        query_text = (
+            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"{meta_section}"
+            f"Question: {question}\n"
+            f"Options: {' '.join(options)}\n"
+            "Reply with only the option letter (A, B, C, or D)."
+        )
+        max_tokens = 12
+    elif task_type == "numerical":
+        query_text = (
+            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"{meta_section}"
+            f"Question: {question}\n"
+            "Reply with only a single number."
+        )
+        max_tokens = 12
+    else:
+        query_text = (
+            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"{meta_section}"
+            f"Question: {question}\n"
+            "Reply concisely in one short phrase or sentence."
+        )
+        max_tokens = 32
+
+    images = [f.image for f in frames]
+    content = [{"type": "image"} for _ in images]
+    content.append({"type": "text", "text": query_text})
+    messages = [{"role": "user", "content": content}]
+
+    processor = bundle["processor"]
+    model = bundle["model"]
+    device = bundle["device"]
+    dtype = bundle["dtype"]
+
+    prompt = processor.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    inputs = processor(text=prompt, images=images, return_tensors="pt")
+    inputs = {
+        key: (
+            value.to(device, dtype=dtype)
+            if isinstance(value, torch.Tensor) and value.is_floating_point()
+            else value.to(device) if isinstance(value, torch.Tensor) else value
+        )
+        for key, value in inputs.items()
+    }
+    prompt_len = inputs["input_ids"].shape[1]
+    with torch.no_grad():
+        output_ids = model.generate(**inputs, max_new_tokens=max_tokens, do_sample=False)
+    return processor.decode(
+        output_ids[0, prompt_len:], skip_special_tokens=True
+    ).strip()

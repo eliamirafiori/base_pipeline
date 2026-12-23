@@ -46,6 +46,10 @@ def parse_args(argv=None):
     p.add_argument("--clip", default="openai/clip-vit-base-patch32")
     p.add_argument("--clip-device", default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--answer-max-frames", type=int, default=None, help="max frames fed to VLM (default: no effective limit, 128)")
+    p.add_argument(
+        "--kfs-params", type=str, default=None,
+        help="JSON dict of KFS method parameter overrides, e.g. '{\"cascade\": {\"min_scene_change\": 0.95}}'",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default="runs", help="output root directory")
     return p.parse_args(argv)
@@ -95,6 +99,12 @@ def main(argv=None):
     )
     top_k = sorted(set(args.top_k))
 
+    # ---------- KFS params ----------
+    kfs_params = {}
+    if args.kfs_params:
+        import json as _json
+        kfs_params = _json.loads(args.kfs_params)
+
     # ---------- Output ----------
     run_dir = Path(args.out) / session_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -116,6 +126,7 @@ def main(argv=None):
         max_videos=args.max_videos,
         max_frames=args.max_frames,
         max_answer_frames=args.answer_max_frames,
+        kfs_params=kfs_params,
     ):
         rows.append(row)
 

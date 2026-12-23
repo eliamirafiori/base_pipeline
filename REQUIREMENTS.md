@@ -63,6 +63,7 @@ trigger_score, features (BLOB: CLIP embedding)`
 - CLIP encodes frames and questions once per (video, method) for frames, per question for questions
 - Cosine similarity ranks frames per question → Top-K selection
 - Qwen answers using exactly the selected Top-K frames — no extra downsampling
+- VLM prompt includes per-frame metadata (motion label, sharpness, trigger score, stage reached)
 - DB flushed after each (video, method) — zero contamination between KFS methods
 ### FR-4 — Datasets
 - VSI-Bench adapter first (setup, validate, load_records, iter_videos)
@@ -72,7 +73,10 @@ trigger_score, features (BLOB: CLIP embedding)`
 ### FR-5 — CLI
 - `--dataset`, `--method` (repeatable or `all`), `--pipeline`,
   `--top-k` (default `8 16 32`), `--max-videos`, `--vlm`, `--clip`,
-  `--seed`, `--out`
+  `--clip-device`, `--answer-max-frames`, `--kfs-params`, `--seed`, `--out`
+- `--kfs-params`: JSON dict of per-method parameter overrides (e.g. cascade
+  `min_scene_change`, `min_flow_disp`), applied via `kfs.build_method()`.
+- Same videos, VLM, prompts and top-k list across all arms.
 
 ### FR-6 — Reporting
 - `runs/<session_id>/results.csv` — one row per (session, method, top_k, video_id, question_id)

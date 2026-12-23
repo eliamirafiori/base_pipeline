@@ -55,6 +55,16 @@ python -m src.main --method uniform --method cascade --max-videos 10
 VLM_MIN_PIXELS=50176 VLM_MAX_PIXELS=50176 python -m src.main \
   --dataset vsi --method uniform --top-k 8 --max-videos 1 \
   --clip-device cpu --answer-max-frames 2
+
+# Fine-tune cascade parameters for VSI-Bench
+python -m src.main --dataset vsi --method cascade --top-k 8 16 32 \
+  --max-videos 5 \
+  --kfs-params '{"cascade": {"min_scene_change": 0.95, "min_flow_disp": 55.0}}'
+
+# Fine-tune fourier threshold
+python -m src.main --dataset vsi --method fourier --top-k 8 16 32 \
+  --max-videos 5 \
+  --kfs-params '{"fourier": {"threshold": 0.45, "blur_thresh": 12.0}}'
 ```
 
 ## Run the baseline on a cluster (background)
