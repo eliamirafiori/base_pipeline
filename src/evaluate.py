@@ -1,11 +1,13 @@
 """Run one experiment: (video, kfs_method, top_k) -> score + metrics.
 
-Linear flow:
-  1. KFS selects keyframes (question-agnostic, Stage 1)
-  2. CLIP embeds keyframes -> saved to SQLite with `features` column
-  3. CLIP embeds question -> cosine similarity -> Top-K frames
-  4. Qwen answers using Top-K frames + question + options
-  5. Score answer -> return dict for CSV logging
+Linear flow per session:
+  1. KFS selects keyframes (question-agnostic, Stage 1) — once per (video, method)
+  2. CLIP embeds keyframes -> saved to SQLite with `features` column — once per (video, method)
+  3. CLIP embeds question -> cosine similarity -> Top-K frames — per question
+  4. Qwen answers using Top-K frames + question + options — per question
+  5. Score answer -> return dict for CSV logging — per question
+
+DB is flushed (committed) after each video.
 """
 
 import csv
@@ -25,44 +27,34 @@ from src import llm as llm_module
 
 
 def run_one(
-    video_source,
+    frames,
+    frame_embeds,
+    kfs_metrics,
     record,
-    kfs_method_id,
     top_k,
     clip_bundle,
     llm_bundle,
-    db_conn,
     video_id,
-    max_frames=None,
+    session_id,
+    max_answer_frames=None,
 ):
-    """Run a single (video, method, top_k) experiment for one question.
+    """Run Stages 2-4 for one question using pre-computed Stage 1 results.
+
+    Args:
+        frames: list of Frame from Stage 1 (already computed for this video+method)
+        frame_embeds: CLIP embeddings for `frames` (N, 512)
+        kfs_metrics: metrics dict from Stage 1
+        record: the question Record
+        top_k: number of frames to retrieve
+        clip_bundle: CLIP model bundle
+        llm_bundle: Qwen VLM bundle
+        video_id: identifier for this video
+        session_id: session/run identifier
+        max_answer_frames: max frames to feed VLM
 
     Returns a dict with score and metrics, suitable for a CSV row.
     """
     started = time.perf_counter()
-
-    # ---------- Stage 1: question-agnostic KFS ----------
-    method = kfs_module.build_method(kfs_method_id)
-    frames, kfs_metrics = kfs_module.perform_kfs(
-        video_source, method, max_frames=max_frames
-    )
-
-    # ---------- Save keyframes to SQLite with CLIP features ----------
-    frame_embeds = clip_module.encode_frames(
-        clip_bundle, [f.image for f in frames], batch_size=32
-    )
-    for i, f in enumerate(frames):
-        db_module.save_frame(
-            conn=db_conn,
-            video_id=video_id,
-            frame_idx=f.frame_idx,
-            timestamp=f.timestamp,
-            image_path="",  # not stored on disk; kept for schema completeness
-            kfs_method=kfs_method_id,
-            sharpness=f.sharpness,
-            trigger_score=f.trigger_score,
-            features=frame_embeds[i].cpu().numpy(),
-        )
 
     # ---------- Stage 2: CLIP cosine similarity -> Top-K ----------
     question_text = record.question
@@ -85,6 +77,7 @@ def run_one(
         record.question,
         record.options,
         record.task_type,
+        max_frames=max_answer_frames,
     )
 
     # ---------- Stage 4: score ----------
@@ -106,7 +99,8 @@ def run_one(
         diversity = 0.0
 
     return {
-        "method": kfs_method_id,
+        "session_id": session_id,
+        "method": record.method if hasattr(record, "method") else "unknown",
         "top_k": top_k,
         "video_id": video_id,
         "question_id": record.id,
@@ -127,9 +121,17 @@ def run_sweep(
     clip_bundle,
     llm_bundle,
     db_conn,
+    session_id,
     max_videos=None,
+    max_frames=None,
+    max_answer_frames=None,
 ):
     """Run the full sweep: dataset -> video -> method -> top_k -> question.
+
+    Stage 1 (KFS + CLIP encode + DB save) runs once per (video, method).
+    Stages 2-4 run per question.
+
+    DB is flushed after each video.
 
     Yields one CSV row dict per (video, method, top_k, question).
     """
@@ -152,24 +154,54 @@ def run_sweep(
         scene_questions = by_scene[scene_name]
 
         for method_id in tqdm(methods, desc=f"{scene_name} methods", leave=False):
+            # ---------- Stage 1: KFS once per (video, method) ----------
+            method = kfs_module.build_method(method_id)
+            frames, kfs_metrics = kfs_module.perform_kfs(
+                video_source, method, max_frames=max_frames
+            )
+
+            # ---------- CLIP encode keyframes once ----------
+            frame_embeds = clip_module.encode_frames(
+                clip_bundle, [f.image for f in frames], batch_size=32
+            )
+
+            # ---------- Save to SQLite (batched, committed per video) ----------
+            for i, f in enumerate(frames):
+                db_module.save_frame(
+                    conn=db_conn,
+                    video_id=video_id,
+                    frame_idx=f.frame_idx,
+                    timestamp=f.timestamp,
+                    image_path="",
+                    kfs_method=method_id,
+                    sharpness=f.sharpness,
+                    trigger_score=f.trigger_score,
+                    features=frame_embeds[i].cpu().numpy(),
+                )
+
+            # ---------- Stages 2-4 per question ----------
             for top_k in top_k_values:
                 for record in scene_questions:
+                    # Attach method_id to record for CSV output
+                    record.method = method_id
                     yield run_one(
-                        video_source=video_source,
+                        frames=frames,
+                        frame_embeds=frame_embeds,
+                        kfs_metrics=kfs_metrics,
                         record=record,
-                        kfs_method_id=method_id,
                         top_k=top_k,
                         clip_bundle=clip_bundle,
                         llm_bundle=llm_bundle,
-                        db_conn=db_conn,
                         video_id=video_id,
+                        session_id=session_id,
+                        max_answer_frames=max_answer_frames,
                     )
 
 
 def write_csv(rows, out_path):
     """Write list of row dicts to CSV."""
     fieldnames = [
-        "method", "top_k", "video_id", "question_id", "accuracy",
+        "session_id", "method", "top_k", "video_id", "question_id", "accuracy",
         "avg_kfs", "keep_pct", "ms_per_frame", "diversity", "runtime_sec",
     ]
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)

@@ -66,10 +66,11 @@ Flags: `--dataset`, `--method` (repeatable/`all`), `--pipeline`,
 
 ## 6. Outputs
 
-`runs/<timestamp>/results.csv`:
+`runs/<session_id>/results.csv`:
 
 | Column | Meaning |
 |--------|---------|
+| session_id | Unique session/run identifier |
 | method | KFS method id |
 | top_k | Number of frames retrieved |
 | video_id | Video identifier |
@@ -81,7 +82,7 @@ Flags: `--dataset`, `--method` (repeatable/`all`), `--pipeline`,
 | diversity | 1 - mean off-diagonal cosine similarity |
 | runtime_sec | End-to-end seconds per video |
 
-SQLite database: `runs/<timestamp>/features.db` with `frames` table.
+SQLite database: `runs/<session_id>/features.db` with `frames` table.
 
 ## 7. Environment
 

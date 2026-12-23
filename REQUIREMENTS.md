@@ -75,8 +75,8 @@ trigger_score, features (BLOB: CLIP embedding)`
   `--seed`, `--out`
 
 ### FR-6 — Reporting
-- `runs/<timestamp>/results.csv` — one row per (method, top_k, video, question)
-- Columns: `method, top_k, video_id, question_id, accuracy, avg_kfs,
+- `runs/<session_id>/results.csv` — one row per (session, method, top_k, video_id, question_id)
+- Columns: `session_id, method, top_k, video_id, question_id, accuracy, avg_kfs,
   keep_pct, ms_per_frame, diversity, runtime_sec`
 
 ## 6. Metrics

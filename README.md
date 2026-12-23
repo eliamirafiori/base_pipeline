@@ -84,12 +84,13 @@ EOF
 
 ## Outputs
 
-Each run writes `runs/<timestamp>/`:
+Each run writes `runs/<session_id>/`:
 
-- `results.csv` — one row per (method, top_k, video_id, question_id)
-  Columns: `method, top_k, video_id, question_id, accuracy, avg_kfs,
-  keep_pct, ms_per_frame, diversity, runtime_sec`
+- `results.csv` — one row per (session, method, top_k, video_id, question_id)
+  Columns: `session_id, method, top_k, video_id, question_id, accuracy,
+  avg_kfs, keep_pct, ms_per_frame, diversity, runtime_sec`
 - `features.db` — SQLite database with per-frame CLIP embeddings
+  (linked via `video_id` + `kfs_method`)
 
 ## Run tests
 

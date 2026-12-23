@@ -53,7 +53,10 @@ def save_frame(
     trigger_score: float,
     features: np.ndarray,
 ):
-    """Insert or replace one frame row with its CLIP embedding."""
+    """Insert or replace one frame row with its CLIP embedding.
+
+    Does not commit; call conn.commit() after a batch of inserts.
+    """
     conn.execute(
         """
         INSERT OR REPLACE INTO frames
@@ -72,7 +75,6 @@ def save_frame(
             _serialize(features),
         ),
     )
-    conn.commit()
 
 
 def load_frames(conn, video_id: str, kfs_method: str):

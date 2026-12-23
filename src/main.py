@@ -9,16 +9,16 @@ import argparse
 from datetime import datetime, timezone
 from pathlib import Path
 import random
+import uuid
 
 import numpy as np
 import torch
-from tqdm import tqdm
 
 from src import datasets, evaluate, kfs, db as db_module, llm, clip as clip_module
 
 PIPELINES = ("topk",)  # only Pipeline 1 (CLIP Top-K) for now
 CSV_FIELDS = [
-    "method", "top_k", "video_id", "question_id", "accuracy",
+    "session_id", "method", "top_k", "video_id", "question_id", "accuracy",
     "avg_kfs", "keep_pct", "ms_per_frame", "diversity", "runtime_sec",
 ]
 
@@ -44,6 +44,7 @@ def parse_args(argv=None):
     p.add_argument("--vlm", default=llm.DEFAULT_VLM)
     p.add_argument("--clip", default="openai/clip-vit-base-patch32")
     p.add_argument("--clip-device", default="auto", choices=["auto", "cpu", "cuda"])
+    p.add_argument("--answer-max-frames", type=int, default=None, help="max frames fed to VLM")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default="runs", help="output root directory")
     return p.parse_args(argv)
@@ -65,6 +66,9 @@ def main(argv=None):
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+
+    # Each run is a session; all rows in results.csv carry this session_id.
+    session_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + str(uuid.uuid4())[:8]
 
     # ---------- Preflight ----------
     options = dataset_options(args)
@@ -91,7 +95,7 @@ def main(argv=None):
     top_k = sorted(set(args.top_k))
 
     # ---------- Output ----------
-    run_dir = Path(args.out) / datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = Path(args.out) / session_id
     run_dir.mkdir(parents=True, exist_ok=True)
     csv_path = run_dir / "results.csv"
     db_path = run_dir / "features.db"
@@ -107,11 +111,15 @@ def main(argv=None):
         clip_bundle=clip_bundle,
         llm_bundle=llm_bundle,
         db_conn=db_conn,
+        session_id=session_id,
         max_videos=args.max_videos,
+        max_frames=args.max_frames,
+        max_answer_frames=args.answer_max_frames,
     ):
         rows.append(row)
 
     evaluate.write_csv(rows, csv_path)
+    db_conn.commit()
     db_conn.close()
 
     print(f"[done] {csv_path} and {db_path}")
