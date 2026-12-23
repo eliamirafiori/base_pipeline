@@ -485,20 +485,52 @@ def validate(dataset_name="vsi", config=None, split=None, max_videos=None, recor
 # Scorers
 # ---------------------------------------------------------------------------
 def score_multiple_choice(prediction, ground_truth, options):
-    """MC scoring: accept a letter or the text of the chosen option."""
-    pred = prediction.strip().lower()
+    r"""MC scoring: accept a letter or the text of the chosen option.
+
+    Uses a tiered extractor robust to free-form text:
+      1. Exact single letter: ^\(?([a-z])\)?[\.\):]?$
+      2. Explicit phrasing: (?:answer|option|choice)\s*(?:is|:)?\s*\(?([a-z])\)?\b
+      3. Leading prefix: ^\(?([a-z])\)?[\.\):]\s+
+      4. Option body text fallback.
+    """
+    pred = prediction.strip()
+    pred_lower = pred.lower()
     gt = ground_truth.strip().lower()
-    letter = re.search(r"\b([a-d])\b", pred)
-    if letter and letter.group(1) == gt:
-        return 1.0
+    n_options = len(options or [])
+    valid_letters = [chr(65 + i) for i in range(n_options)]
+    valid_letters_lower = [c.lower() for c in valid_letters]
+
+    import re as _re
+
+    # Tier 1: Exact single letter (e.g. "B", "(B)", "B.", "B:")
+    m = _re.search(r"^\(?([a-z])\)?[\.\):]?\s*$", pred_lower, _re.IGNORECASE)
+    if m and m.group(1).lower() in valid_letters_lower:
+        return 1.0 if m.group(1).lower() == gt else 0.0
+
+    # Tier 2: Explicit phrasing (e.g. "The answer is B", "Option C:")
+    m = _re.search(
+        r"(?:answer|option|choice)\s*(?:is|:)?\s*\(?([a-z])\)?\b",
+        pred_lower,
+        _re.IGNORECASE,
+    )
+    if m and m.group(1).lower() in valid_letters_lower:
+        return 1.0 if m.group(1).lower() == gt else 0.0
+
+    # Tier 3: Leading prefix (e.g. "B. something", "(C) something")
+    m = _re.search(r"^\(?([a-z])\)?[\.\)]\s+", pred_lower, _re.IGNORECASE)
+    if m and m.group(1).lower() in valid_letters_lower:
+        return 1.0 if m.group(1).lower() == gt else 0.0
+
+    # Tier 4: Option body text fallback
     for option in options or []:
         opt = str(option).lower().strip()
         is_gt = opt.startswith(f"{gt}.") or opt.startswith(f"({gt})")
         if is_gt:
-            body = re.sub(r"^\(?[a-d]\)?\.?\s*", "", opt)
-            if body and body in pred:
+            body = _re.sub(r"^\(?[a-z]\)?\.?\s*", "", opt)
+            if body and body in pred_lower:
                 return 1.0
-    return 1.0 if pred == gt else 0.0
+
+    return 1.0 if pred_lower == gt else 0.0
 
 
 def score_numerical_mra(prediction, ground_truth):

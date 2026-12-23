@@ -7,6 +7,7 @@
 
 import argparse
 import csv
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 import random
@@ -19,8 +20,9 @@ from src import datasets, evaluate, kfs, db as db_module, llm, clip as clip_modu
 
 PIPELINES = ("topk",)  # only Pipeline 1 (CLIP Top-K) for now
 CSV_FIELDS = [
-    "session_id", "method", "top_k", "video_id", "question_id", "accuracy",
-    "avg_kfs", "keep_pct", "ms_per_frame", "diversity", "runtime_sec",
+    "session_id", "method", "top_k", "video_id", "question_id", "question_type",
+    "prediction", "ground_truth", "accuracy", "avg_kfs", "keep_pct",
+    "ms_per_frame", "diversity", "runtime_sec", "selected_frame_indices",
 ]
 
 
@@ -50,6 +52,10 @@ def parse_args(argv=None):
         "--kfs-params", type=str, default=None,
         help="JSON dict of KFS method parameter overrides, e.g. '{\"cascade\": {\"min_scene_change\": 0.95}}'",
     )
+    p.add_argument(
+        "--include-frame-meta", action="store_true", default=False,
+        help="Include per-frame metadata (motion, sharpness, trigger, stage) in VLM prompt",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default="runs", help="output root directory")
     return p.parse_args(argv)
@@ -77,12 +83,14 @@ def main(argv=None):
 
     # ---------- Preflight ----------
     options = dataset_options(args)
-    ok, issues = datasets.validate(args.dataset, options, max_videos=args.max_videos)
+    # Load records once; pass to validate() to avoid double dataset loading.
+    records = datasets.load_records(args.dataset, options)
+    ok, issues = datasets.validate(dataset_name=args.dataset, options=options,
+                                   max_videos=args.max_videos, records=records)
     if not ok:
         raise RuntimeError("dataset preflight failed: " + "; ".join(issues))
 
     # ---------- Load dataset ----------
-    records = datasets.load_records(args.dataset, options)
     video_iterator = lambda target_scenes=None: datasets.iter_videos(
         records, target_scenes=target_scenes
     )
@@ -102,13 +110,13 @@ def main(argv=None):
     # ---------- KFS params ----------
     kfs_params = {}
     if args.kfs_params:
-        import json as _json
-        kfs_params = _json.loads(args.kfs_params)
+        kfs_params = json.loads(args.kfs_params)
 
     # ---------- Output ----------
     run_dir = Path(args.out) / session_id
     run_dir.mkdir(parents=True, exist_ok=True)
     csv_path = run_dir / "results.csv"
+    jsonl_path = run_dir / "results.jsonl"
     db_path = run_dir / "features.db"
 
     db_conn = db_module.connect(db_path)
@@ -127,6 +135,8 @@ def main(argv=None):
         max_frames=args.max_frames,
         max_answer_frames=args.answer_max_frames,
         kfs_params=kfs_params,
+        include_meta=args.include_frame_meta,
+        jsonl_path=jsonl_path,
     ):
         rows.append(row)
 
@@ -138,7 +148,7 @@ def main(argv=None):
 
     # ----- Automatic per-run summary: accuracy per method × top_k -----
     print()
-    summarize_results(csv_path, sort_by="accuracy", ascending=False, group_by="method,top_k")
+    evaluate_summarize(csv_path, sort_by="accuracy", ascending=False, group_by="method,top_k")
 
     return 0
 
@@ -229,12 +239,11 @@ def read_results(csv_path: str, sort_by: str = "accuracy", ascending: bool = Fal
 # ---------------------------------------------------------------------------
 # Utility: summarize results.csv by method (averaging across videos/questions)
 # ---------------------------------------------------------------------------
-# Metrics that should be averaged (numeric columns to aggregate)
 _NUMERIC_COLS = ["accuracy", "avg_kfs", "keep_pct", "ms_per_frame", "diversity", "runtime_sec"]
 
 
-def summarize_results(csv_path: str, sort_by: str = "accuracy", ascending: bool = False,
-                      group_by: str = "method"):
+def evaluate_summarize(csv_path: str, sort_by: str = "accuracy", ascending: bool = False,
+                       group_by: str = "method,top_k"):
     """Read results.csv and print an averaged table grouped by method.
 
     Each row in results.csv is one (video, method, top_k, question) result.
@@ -245,7 +254,7 @@ def summarize_results(csv_path: str, sort_by: str = "accuracy", ascending: bool 
         csv_path: Path to a results.csv file produced by a run.
         sort_by: Column name to sort the summary by (default: "accuracy").
         ascending: If True, sort ascending; otherwise descending.
-        group_by: Column to group by (default: "method").  Use "method" to
+        group_by: Column to group by (default: "method,top_k").  Use "method" to
             compare KFS methods overall, or "method,top_k" to compare
             method x top_k combinations.
     """

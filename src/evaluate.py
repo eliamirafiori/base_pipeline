@@ -4,8 +4,8 @@ Linear flow per session:
   1. KFS selects keyframes (question-agnostic, Stage 1) — once per (video, method)
   2. CLIP embeds keyframes → saved to SQLite with `features` column — once per (video, method)
   3. CLIP embeds question → cosine similarity vs all frame vectors → Top-K — per question
-  4. Qwen answers using EXACTLY those Top-K frames + question + options + frame metadata — per question
-  5. Score answer -> return dict for CSV logging — per question
+  4. Qwen answers using EXACTLY those Top-K frames + question + options + optional frame metadata — per question
+  5. Score answer -> return dict for CSV/JSONL logging — per question
   6. DB flushed after each (video, method) — clean slate for next KFS method
 
 This guarantees zero contamination:
@@ -15,6 +15,7 @@ This guarantees zero contamination:
 """
 
 import csv
+import json
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -30,19 +31,6 @@ from src import kfs as kfs_module
 from src import llm as llm_module
 
 
-def _frame_meta_line(f) -> str:
-    """Build a one-line metadata description for a Frame.
-
-    Helps the VLM understand which frames are high-motion/novelty vs
-    stationary/blurry, so it can weight them appropriately.
-    """
-    return (
-        f"  [{f.frame_idx}] t={f.timestamp}s "
-        f"(motion={f.motion_label}, sharpness={f.sharpness:.1f}, "
-        f"trigger={f.trigger_score:.3f}, stage={f.stage_reached})"
-    )
-
-
 def run_video_method(
     video_source,
     scene_questions,
@@ -56,12 +44,17 @@ def run_video_method(
     max_frames=None,
     max_answer_frames=None,
     kfs_params=None,
+    include_meta=False,
+    jsonl_path=None,
 ):
     """Run all questions for one (video, KFS method) combination.
 
     Stage 1 + CLIP encoding runs once per (video, method).
     Stages 2-4 run per question with independent Top-K selection.
     DB is flushed when this function returns.
+
+    Args:
+        jsonl_path: If set, stream each result row as JSONL immediately (crash-safe).
     """
     started = time.perf_counter()
 
@@ -96,41 +89,66 @@ def run_video_method(
         )
     db_conn.commit()
 
-    # Pre-compute per-frame metadata lines for the VLM prompt
-    frame_meta_lines = [_frame_meta_line(f) for f in frames]
-    frame_meta_text = "\n".join(frame_meta_lines)
+    # Pre-compute per-frame metadata lines for the VLM prompt (only if include_meta)
+    if include_meta:
+        frame_meta_lines = [
+            (
+                f"  [{f.frame_idx}] t={f.timestamp}s "
+                f"(motion={f.motion_label}, sharpness={f.sharpness:.1f}, "
+                f"trigger={f.trigger_score:.3f}, stage={f.stage_reached})"
+            )
+            for f in frames
+        ]
+    else:
+        frame_meta_lines = [""] * len(frames)
 
     results = []
 
     # ---------- Stages 2-4 per question ----------
     for question in scene_questions:
-        q_started = time.perf_counter()
-
-        # Stage 2: CLIP cosine similarity -> Top-K indices
+        # Stage 2: CLIP cosine similarity -> ranked indices (same for all top_k)
         text_embed = clip_module.encode_text(clip_bundle, [question.question])  # (1, 512)
         sim = (text_embed @ frame_embeds.T).squeeze(0)  # (N,)
         sim_row = sim.float().cpu().numpy()
+        full_ranked = np.argsort(-sim_row).tolist()  # all frames ranked by similarity
+
+        # Diversity computed once on full ranking (top-32 subset for diversity)
+        if len(full_ranked) > 1:
+            k_div = min(32, len(full_ranked))
+            sel_embeds = frame_embeds[full_ranked[:k_div]]
+            sim_mat = sel_embeds @ sel_embeds.T  # (k, k)
+            n = sim_mat.shape[0]
+            mask = ~torch.eye(n, dtype=bool, device=sim_mat.device)
+            off_diag = sim_mat[mask].cpu().numpy()
+            diversity_full = float(1.0 - np.mean(off_diag)) if off_diag.size > 0 else 0.0
+        else:
+            diversity_full = 0.0
 
         for top_k in top_k_values:
+            top_k_started = time.perf_counter()
+
             k = min(top_k, len(frames))
-            ranked = np.argsort(-sim_row)[:k].tolist()
+            # Sort selected indices chronologically for VLM (temporal order)
+            ranked = sorted(full_ranked[:k])
             selected_frames = [frames[i] for i in ranked]
 
             # Build per-frame metadata for the selected frames (chronological order)
-            selected_meta_lines = [
-                frame_meta_lines[i] for i in sorted(ranked)
-            ]
-            selected_meta_text = "\n".join(selected_meta_lines)
+            if include_meta:
+                selected_meta_lines = [frame_meta_lines[i] for i in ranked]
+                selected_meta_text = "\n".join(selected_meta_lines)
+            else:
+                selected_meta_text = ""
 
             # Stage 3: Qwen answers using EXACTLY these Top-K frames,
-            # with frame metadata embedded in the prompt
-            answer = llm_module.ask_vlm_with_meta(
+            # with optional frame metadata embedded in the prompt
+            answer = llm_module.ask_vlm(
                 llm_bundle,
                 selected_frames,
                 question.question,
                 question.options,
                 question.task_type,
-                selected_meta_text,
+                frame_meta_text=selected_meta_text,
+                include_meta=include_meta,
                 max_frames=max_answer_frames,
             )
 
@@ -139,34 +157,34 @@ def run_video_method(
                 question, prediction=answer, selected_frames=selected_frames
             )
 
-            q_runtime = time.perf_counter() - q_started
+            top_k_runtime = time.perf_counter() - top_k_started
 
-            # Diversity among selected frames
-            if len(ranked) > 1:
-                sel_embeds = frame_embeds[ranked]  # (k, 512)
-                sim_mat = sel_embeds @ sel_embeds.T  # (k, k)
-                n = sim_mat.shape[0]
-                mask = ~torch.eye(n, dtype=bool, device=sim_mat.device)
-                off_diag = sim_mat[mask].cpu().numpy()
-                diversity = float(1.0 - np.mean(off_diag)) if off_diag.size > 0 else 0.0
-            else:
-                diversity = 0.0
+            # Selected frame indices (chronological order)
+            selected_indices = sorted(ranked)
 
-            results.append(
-                {
-                    "session_id": session_id,
-                    "method": kfs_method_id,
-                    "top_k": top_k,
-                    "video_id": video_id,
-                    "question_id": question.id,
-                    "accuracy": float(score),
-                    "avg_kfs": float(kfs_metrics["n_selected"]),
-                    "keep_pct": float(kfs_metrics["keep_pct"]),
-                    "ms_per_frame": float(kfs_metrics["ms_per_frame"]),
-                    "diversity": diversity,
-                    "runtime_sec": q_runtime,
-                }
-            )
+            result = {
+                "session_id": session_id,
+                "method": kfs_method_id,
+                "top_k": top_k,
+                "video_id": video_id,
+                "question_id": question.id,
+                "question_type": question.question_type,
+                "prediction": answer,
+                "ground_truth": question.ground_truth,
+                "accuracy": float(score),
+                "avg_kfs": float(kfs_metrics["n_selected"]),
+                "keep_pct": float(kfs_metrics["keep_pct"]),
+                "ms_per_frame": float(kfs_metrics["ms_per_frame"]),
+                "diversity": diversity_full,
+                "runtime_sec": top_k_runtime,
+                "selected_frame_indices": json.dumps(selected_indices),
+            }
+            results.append(result)
+
+            # Stream to JSONL immediately (crash-safe)
+            if jsonl_path is not None:
+                with open(jsonl_path, "a", encoding="utf-8") as jf:
+                    jf.write(json.dumps(result) + "\n")
 
     # ---------- Flush DB after each (video, method) ----------
     db_module.clear_video(db_conn, video_id, kfs_method_id)
@@ -187,6 +205,8 @@ def run_sweep(
     max_frames=None,
     max_answer_frames=None,
     kfs_params=None,
+    include_meta=False,
+    jsonl_path=None,
 ):
     """Run the full sweep: dataset -> video -> method -> top_k -> question.
 
@@ -195,7 +215,7 @@ def run_sweep(
       2. For each question: CLIP cosine similarity -> Top-K -> VLM answers -> score
       3. DB flushed before next method
 
-    Yields one CSV row dict per (video, method, top_k, question).
+    Yields one result dict per (video, method, top_k, question).
     """
     scenes = sorted({r.scene_name for r in records})
     if max_videos is not None:
@@ -205,19 +225,25 @@ def run_sweep(
     for r in records:
         by_scene[r.scene_name].append(r)
 
-    video_id_counter = 0
-    for scene_name, video_source in tqdm(
-        video_iterator(target_scenes=set(scenes)),
-        desc="videos",
-        total=len(scenes),
-    ):
-        video_id = f"{scene_name}_{video_id_counter}"
-        video_id_counter += 1
+    for scene_name in tqdm(scenes, desc="videos", total=len(scenes)):
+        # Use scene_name directly as video_id (deterministic, independent of max-videos)
+        video_id = scene_name
+        video_source = None  # Will be resolved by iter_videos below
+
+        # Find the video source for this scene
+        scene_source = None
+        for s_name, s_source in video_iterator(target_scenes={scene_name}):
+            scene_source = s_source
+            break
+
+        if scene_source is None:
+            continue
+
         scene_questions = by_scene[scene_name]
 
         for method_id in tqdm(methods, desc=f"{scene_name} methods", leave=False):
             for row in run_video_method(
-                video_source=video_source,
+                video_source=scene_source,
                 scene_questions=scene_questions,
                 kfs_method_id=method_id,
                 top_k_values=top_k_values,
@@ -229,15 +255,39 @@ def run_sweep(
                 max_frames=max_frames,
                 max_answer_frames=max_answer_frames,
                 kfs_params=kfs_params,
+                include_meta=include_meta,
+                jsonl_path=jsonl_path,
             ):
-                yield row
+                yield result_to_row(row)
+
+
+def result_to_row(row):
+    """Flatten a result dict to CSV-compatible row (drops JSON columns)."""
+    return {
+        "session_id": row["session_id"],
+        "method": row["method"],
+        "top_k": row["top_k"],
+        "video_id": row["video_id"],
+        "question_id": row["question_id"],
+        "question_type": row["question_type"],
+        "prediction": row["prediction"],
+        "ground_truth": row["ground_truth"],
+        "accuracy": row["accuracy"],
+        "avg_kfs": row["avg_kfs"],
+        "keep_pct": row["keep_pct"],
+        "ms_per_frame": row["ms_per_frame"],
+        "diversity": row["diversity"],
+        "runtime_sec": row["runtime_sec"],
+        "selected_frame_indices": row["selected_frame_indices"],
+    }
 
 
 def write_csv(rows, out_path):
     """Write list of row dicts to CSV."""
     fieldnames = [
-        "session_id", "method", "top_k", "video_id", "question_id", "accuracy",
-        "avg_kfs", "keep_pct", "ms_per_frame", "diversity", "runtime_sec",
+        "session_id", "method", "top_k", "video_id", "question_id", "question_type",
+        "prediction", "ground_truth", "accuracy", "avg_kfs", "keep_pct",
+        "ms_per_frame", "diversity", "runtime_sec", "selected_frame_indices",
     ]
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w", newline="", encoding="utf-8") as handle:
