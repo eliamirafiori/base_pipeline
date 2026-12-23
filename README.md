@@ -114,6 +114,10 @@ python -c "from src.main import summarize_results; summarize_results('runs/<sess
 
 Column arrows: `↑` = higher is better, `↓` = lower is better.
 
+**Automatic summary:** Every run of `python -m src.main` automatically prints a
+method × top_k accuracy table at the end, so you can immediately see which
+combination performs best without running a second command.
+
 ## No YAML
 
 There are no YAML config files anywhere. All configuration is via CLI flags.

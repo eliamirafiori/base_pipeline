@@ -124,6 +124,11 @@ def main(argv=None):
     db_conn.close()
 
     print(f"[done] {csv_path} and {db_path}")
+
+    # ----- Automatic per-run summary: accuracy per method × top_k -----
+    print()
+    summarize_results(csv_path, sort_by="accuracy", ascending=False, group_by="method,top_k")
+
     return 0
 
 
