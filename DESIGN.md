@@ -18,7 +18,7 @@
 | `src/datasets.py` | `Record`, VSI adapter, `validate()`, scorers |
 | `src/db.py` | SQLite: save/load frames + `features` embeddings |
 | `src/clip.py` | Load CLIP, encode frames → vectors, encode questions → vectors |
-| `src/llm.py` | Load Qwen2-VL, `ask_vlm(frames, question, options) -> answer` |
+| `src/llm.py` | Load Qwen3-VL, `ask_vlm(frames, question, options) -> answer` |
 | `src/evaluate.py` | `run_one(video, kfs_method, top_k) -> score + metrics` |
 | `src/main.py` | CLI flags, sweep loop, CSV output |
 
@@ -93,4 +93,5 @@ SQLite database: `runs/<session_id>/features.db` with `frames` table
 
 - Python 3.12, NVIDIA A100
 - torch, transformers compatible with A100 (no legacy `AutoModelForImageTextToText`)
+- Controlled VLM: `Qwen/Qwen3-VL-4B-Instruct`
 - `VLM_MIN_PIXELS`, `VLM_MAX_PIXELS` env vars for pixel budget control

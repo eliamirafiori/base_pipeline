@@ -45,7 +45,7 @@ def parse_args(argv=None):
     p.add_argument("--vlm", default=llm.DEFAULT_VLM)
     p.add_argument("--clip", default="openai/clip-vit-base-patch32")
     p.add_argument("--clip-device", default="auto", choices=["auto", "cpu", "cuda"])
-    p.add_argument("--answer-max-frames", type=int, default=None, help="max frames fed to VLM")
+    p.add_argument("--answer-max-frames", type=int, default=None, help="max frames fed to VLM (default: no effective limit, 128)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default="runs", help="output root directory")
     return p.parse_args(argv)

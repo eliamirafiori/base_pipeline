@@ -13,18 +13,37 @@ from transformers import AutoModelForCausalLM, AutoProcessor
 
 AutoModelForVision2Seq = getattr(transformers, "AutoModelForVision2Seq", None)
 
-DEFAULT_VLM = "Qwen/Qwen2-VL-2B-Instruct"
+DEFAULT_VLM = "Qwen/Qwen3-VL-4B-Instruct"
 
 # Controlled frame/pixel budgets.  Keep identical across all arms.
 # On small GPUs, lower these via env; on A100 the defaults are safe.
 MIN_PIXELS = int(os.environ.get("VLM_MIN_PIXELS", 256 * 28 * 28))
 MAX_PIXELS = int(os.environ.get("VLM_MAX_PIXELS", 384 * 28 * 28))
-MAX_ANSWER_FRAMES = int(os.environ.get("VLM_MAX_FRAMES", 8))
+# Default: no effective frame limit — let all selected Top-K frames reach the VLM.
+MAX_ANSWER_FRAMES = int(os.environ.get("VLM_MAX_FRAMES", 128))
 
 PROMPTS = {
-    "mc": "Reply with only the option letter (A, B, C, or D).",
-    "numerical": "Reply with only a single number.",
-    "open_qa": "Reply concisely in one short phrase or sentence.",
+    "mc": (
+        "Chronological video frames at timestamps [{timestamps}].\n"
+        "Question: {question}\n"
+        "Options: {options}\n"
+        "Reply with only the option letter (A, B, C, or D)."
+    ),
+    "numerical": (
+        "Chronological video frames at timestamps [{timestamps}].\n"
+        "Question: {question}\n"
+        "Reply with only a single number."
+    ),
+    "open_qa": (
+        "Chronological video frames at timestamps [{timestamps}].\n"
+        "Question: {question}\n"
+        "Reply concisely in one short phrase or sentence."
+    ),
+    "relevance": (
+        "Question: {question}\n"
+        "Does this image show visual evidence needed to answer the question? "
+        "Reply with only Yes or No."
+    ),
 }
 
 _MODELS = {}
@@ -127,13 +146,25 @@ def build_prompt(question, options=None, task_type="mc"):
         return "", 0
     if task_type == "mc" and options:
         return (
+            f"Chronological video frames at timestamps [{{timestamps}}].\n"
             f"Question: {question}\n"
-            f"Options: {' '.join(options)}\n{PROMPTS['mc']}",
+            f"Options: {' '.join(options)}\n"
+            f"{PROMPTS['mc'].replace('{timestamps}', '{timestamps}').replace('{question}', '{question}').replace('{options}', '{options}')}",
             12,
         )
     if task_type == "numerical":
-        return f"Question: {question}\n{PROMPTS['numerical']}", 12
-    return f"Question: {question}\n{PROMPTS['open_qa']}", 32
+        return (
+            f"Chronological video frames at timestamps [{{timestamps}}].\n"
+            f"Question: {question}\n"
+            f"{PROMPTS['numerical'].replace('{timestamps}', '{timestamps}').replace('{question}', '{question}')}",
+            12,
+        )
+    return (
+        f"Chronological video frames at timestamps [{{timestamps}}].\n"
+        f"Question: {question}\n"
+        f"{PROMPTS['open_qa'].replace('{timestamps}', '{timestamps}').replace('{question}', '{question}')}",
+        32,
+    )
 
 
 def ask_vlm(bundle, frames, question, options=None, task_type="mc", max_frames=None):
@@ -145,18 +176,40 @@ def ask_vlm(bundle, frames, question, options=None, task_type="mc", max_frames=N
     ``max_frames`` most-relevant frames are kept — no downsampling across the
     full range, so the VLM never sees frames outside the Top-K selection.
     """
-    prompt_text, max_tokens = build_prompt(question, options, task_type)
-    if not frames or not prompt_text:
+    if not frames:
         return ""
     limit = max_frames or MAX_ANSWER_FRAMES
     if len(frames) > limit:
         frames = frames[:limit]  # keep the most relevant ones, not linspace
 
     timestamps = ", ".join(f"{getattr(f, 'timestamp', 0.0)}s" for f in frames)
-    text = f"Chronological video frames at timestamps [{timestamps}].\n{prompt_text}"
+
+    if task_type == "mc" and options:
+        query_text = (
+            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"Question: {question}\n"
+            f"Options: {' '.join(options)}\n"
+            "Reply with only the option letter (A, B, C, or D)."
+        )
+        max_tokens = 12
+    elif task_type == "numerical":
+        query_text = (
+            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"Question: {question}\n"
+            "Reply with only a single number."
+        )
+        max_tokens = 12
+    else:
+        query_text = (
+            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"Question: {question}\n"
+            "Reply concisely in one short phrase or sentence."
+        )
+        max_tokens = 32
+
     images = [f.image for f in frames]
     content = [{"type": "image"} for _ in images]
-    content.append({"type": "text", "text": text})
+    content.append({"type": "text", "text": query_text})
     messages = [{"role": "user", "content": content}]
 
     processor = bundle["processor"]
