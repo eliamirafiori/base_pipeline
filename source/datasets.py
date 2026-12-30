@@ -61,14 +61,23 @@ def _natural_key(path):
     ]
 
 
-def iter_video_frames(video_source, default_fps=2.0):
+def iter_video_frames(video_source, default_fps=2.0, frame_stride=1):
     """Yield ``(frame_idx, timestamp_sec, frame_bgr)`` for many source types.
 
     Accepts an ``.mp4`` path, a folder of images, or a list of PIL images.
     Videos use their real fps; folders and image lists use ``default_fps``.
+
+    ``frame_stride`` keeps every N-th source frame to simulate different
+    temporal sampling rates / camera-motion paces (frame-rate ablation). The
+    yielded ``frame_idx`` and ``timestamp`` remain the original source indices
+    and timestamps, so timestamps stay comparable across strides.
     """
+    stride = max(1, int(frame_stride))
+
     if isinstance(video_source, (list, tuple)):
         for idx, pil_img in enumerate(video_source):
+            if idx % stride != 0:
+                continue
             rgb = np.array(pil_img.convert("RGB"))
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             yield idx, round(idx / default_fps, 2), bgr
@@ -81,6 +90,8 @@ def iter_video_frames(video_source, default_fps=2.0):
             key=_natural_key,
         )
         for idx, image_path in enumerate(images):
+            if idx % stride != 0:
+                continue
             bgr = cv2.imread(str(image_path))
             if bgr is not None:
                 yield idx, round(idx / default_fps, 2), bgr
@@ -96,7 +107,8 @@ def iter_video_frames(video_source, default_fps=2.0):
             ok, frame_bgr = cap.read()
             if not ok:
                 break
-            yield idx, round(idx / fps, 2), frame_bgr
+            if idx % stride == 0:
+                yield idx, round(idx / fps, 2), frame_bgr
             idx += 1
     finally:
         cap.release()

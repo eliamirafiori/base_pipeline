@@ -9,6 +9,7 @@ Default model: ``Qwen/Qwen3-VL-4B-Instruct`` (chosen for accuracy).
 
 import hashlib
 import os
+import re
 import logging
 import numpy as np
 import torch
@@ -123,11 +124,14 @@ def load_vlm(model_id: str = DEFAULT_VLM) -> dict:
         if factory is None:
             errors.append(f"{name}: unavailable in this Transformers version")
             continue
-        kwargs = {"dtype": dtype, "trust_remote_code": True}
+        common = {"trust_remote_code": True}
         if eager:
-            kwargs["attn_implementation"] = "eager"
+            common["attn_implementation"] = "eager"
         try:
-            model = factory.from_pretrained(model_id, **kwargs)
+            try:
+                model = factory.from_pretrained(model_id, torch_dtype=dtype, **common)
+            except TypeError:
+                model = factory.from_pretrained(model_id, dtype=dtype, **common)
             break
         except Exception as exc:
             errors.append(f"{name}: {str(exc)[:200]}")
@@ -156,6 +160,22 @@ def _option_letters(n_options: int) -> str:
     return " ".join(chr(65 + i) for i in range(n_options))
 
 
+def _format_options(options) -> str:
+    """Format MCQ options with their full text (and letter prefixes).
+
+    VSI options already look like ``"A. front-left"``; generic adapters may
+    supply bare texts, so prepend letters when they are missing.
+    """
+    formatted = []
+    for idx, option in enumerate(options or []):
+        text = str(option).strip()
+        if re.match(r"^\(?[A-Za-z]\)?[\.\):]\s*", text):
+            formatted.append(text)
+        else:
+            formatted.append(f"{chr(65 + idx)}. {text}")
+    return " ".join(formatted)
+
+
 def _build_query_text(
     frames,
     question,
@@ -166,6 +186,10 @@ def _build_query_text(
 ) -> str:
     """Build the VLM query text for one question."""
     timestamps = ", ".join(f"{getattr(f, 'timestamp', 0.0)}s" for f in frames)
+    if frames:
+        frame_intro = f"Chronological video frames at timestamps [{timestamps}].\n"
+    else:
+        frame_intro = "No video frames are available.\n"
 
     meta_section = ""
     if include_meta and frame_meta_text:
@@ -176,21 +200,21 @@ def _build_query_text(
 
     if task_type == "mc" and options:
         return (
-            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"{frame_intro}"
             f"{meta_section}"
             f"Question: {question}\n"
-            f"Options: {_option_letters(len(options))}\n"
+            f"Options: {_format_options(options)}\n"
             "Reply with only the option letter."
         )
     if task_type == "numerical":
         return (
-            f"Chronological video frames at timestamps [{timestamps}].\n"
+            f"{frame_intro}"
             f"{meta_section}"
             f"Question: {question}\n"
             "Reply with only a single number."
         )
     return (
-        f"Chronological video frames at timestamps [{timestamps}].\n"
+        f"{frame_intro}"
         f"{meta_section}"
         f"Question: {question}\n"
         "Reply concisely in one short phrase or sentence."

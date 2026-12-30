@@ -611,11 +611,13 @@ def build_method(method_id: str, params: dict | None = None) -> KFSMethod:
     return method
 
 
-def perform_kfs(video_source, method, max_frames=None, frame_size=(384, 288)):
+def perform_kfs(video_source, method, max_frames=None, frame_size=(384, 288),
+                frame_stride=1):
     """Run question-agnostic KFS over a video source.
 
     Returns ``(frames, metrics)`` where ``frames`` is a list of ``Frame`` and
     ``metrics`` contains frame counts, sharpness and timing information.
+    ``frame_stride`` subsamples input frames (temporal pacing ablation).
     """
     method.reset()
     frames: List[Frame] = []
@@ -623,7 +625,9 @@ def perform_kfs(video_source, method, max_frames=None, frame_size=(384, 288)):
     total_frames = 0
     started = time.perf_counter()
 
-    for frame_idx, timestamp, frame_bgr in iter_video_frames(video_source):
+    for frame_idx, timestamp, frame_bgr in iter_video_frames(
+        video_source, frame_stride=frame_stride
+    ):
         total_frames += 1
         if frame_idx == 0:
             method.set_reference(frame_bgr)

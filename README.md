@@ -3,21 +3,24 @@
 Flat, readable evaluation system for testing Key Frame Selection (KFS) methods,
 pipelines, and datasets. Designed to be understood in 5 minutes.
 
+Active code lives in `source/`; `src/` is kept as the old tree/reference.
+
 ## File layout
 
 ```
-src/
+source/
   kfs.py          # 9 classic KFS methods (select video -> keyframes)
-  datasets.py     # Record, VSI adapter, validate(), scorers
+  datasets.py     # Record, iter_video_frames(frame_stride), adapters, validate(), scorers
   db.py           # SQLite: frames table with CLIP `features` column
-  clip.py         # CLIP loader, encode frames/questions
-  llm.py          # Qwen2-VL loader, ask_vlm()
-  evaluate.py     # run_one(video, method, top_k) -> score + metrics
-  main.py         # CLI: --method, --pipeline, --top-k, --max-videos, ...
+  embedder.py     # CLIP loader, encode_frames(), embed_text()
+  vlm.py          # Qwen/Qwen3-VL-4B-Instruct loader, ask_vlm()
+  evaluate.py     # run_video_method(), run_sweep(), CSV/JSONL output
+  results.py      # CSV read/write + grouped summary with directional arrows
+  main.py         # CLI: --dataset, --method, --top-k, --frame-stride, ...
+  download.py     # dataset path/download helper
 ```
 
-Legacy reference (untouched): `src/base.py`, `src/methods.py`, `src/cascade.py`,
-`src/datasets_kfs.py`.
+Legacy reference (untouched): `legacy/` and `src/{base,methods,cascade,datasets_kfs}.py`.
 
 ## Install
 
@@ -43,35 +46,34 @@ bash scripts/download_datasets.sh --dataset castle --dry-run
 
 ```bash
 # All 9 KFS methods x top-k [8, 16, 32] on 5 VSI videos
-python -m src.main --dataset vsi --method all --top-k 8 16 32 --max-videos 5
+python -m source.main --dataset vsi --method all --top-k 8 16 32 --max-videos 5
 
 # Single method, single top-k
-python -m src.main --dataset vsi --method farneback --top-k 16
+python -m source.main --dataset vsi --method farneback --top-k 16
 
 # Multiple specific methods
-python -m src.main --method uniform --method cascade --max-videos 10
+python -m source.main --method uniform --method cascade --max-videos 10
 
 # Reduce pixel/frame budget for small GPUs
-VLM_MIN_PIXELS=50176 VLM_MAX_PIXELS=50176 python -m src.main \
+VLM_MIN_PIXELS=50176 VLM_MAX_PIXELS=50176 python -m source.main \
   --dataset vsi --method uniform --top-k 8 --max-videos 1 \
   --clip-device cpu --answer-max-frames 2
 
 # Fine-tune cascade parameters for VSI-Bench
-python -m src.main --dataset vsi --method cascade --top-k 8 16 32 \
+python -m source.main --dataset vsi --method cascade --top-k 8 16 32 \
   --max-videos 5 \
   --kfs-params '{"cascade": {"min_scene_change": 0.95, "min_flow_disp": 55.0}}'
 
-# Fine-tune fourier threshold
-python -m src.main --dataset vsi --method fourier --top-k 8 16 32 \
-  --max-videos 5 \
-  --kfs-params '{"fourier": {"threshold": 0.45, "blur_thresh": 12.0}}'
+# Frame-rate ablation (keep every 2nd source frame)
+python -m source.main --dataset vsi --method farneback --top-k 16 \
+  --max-videos 5 --frame-stride 2
 ```
 
 ## Run the baseline on a cluster (background)
 
 ```bash
 # Using nohup (simple background run)
-nohup .venv/bin/python -m src.main \
+nohup env PYTHONUNBUFFERED=1 .venv/bin/python -m source.main \
   --dataset vsi --method all --top-k 8 16 32 --max-videos 5 \
   --out runs/vsi_baseline > runs/vsi_baseline.log 2>&1 &
 
@@ -86,7 +88,8 @@ sbatch <<'EOF'
 #SBATCH --mem=32G
 #SBATCH --time=24:00:00
 #SBATCH --output=runs/vsi_baseline_%j.log
-.venv/bin/python -m src.main \
+export PYTHONUNBUFFERED=1
+.venv/bin/python -m source.main \
   --dataset vsi --method all --top-k 8 16 32 --max-videos 5 \
   --out runs/vsi_baseline
 EOF
@@ -97,10 +100,16 @@ EOF
 Each run writes `runs/<session_id>/`:
 
 - `results.csv` — one row per (session, method, top_k, video_id, question_id)
-  Columns: `session_id, method, top_k, video_id, question_id, accuracy,
-  avg_kfs, keep_pct, ms_per_frame, diversity, runtime_sec`
-- `features.db` — SQLite database with per-frame CLIP embeddings
-  (linked via `video_id` + `kfs_method`, flushed between KFS methods)
+  Columns: `session_id, method, top_k, video_id, question_id, question_type,
+  prediction, ground_truth, accuracy, avg_kfs, keep_pct, ms_per_frame, diversity,
+  runtime_sec, selected_frame_indices`
+  (`selected_frame_indices` is a JSON list in chronological order)
+- `results.jsonl` — same rows streamed one-by-one during the run (crash-safe)
+- `features.db` — persistent SQLite database with per-frame CLIP embeddings
+  keyed by `(video_id, frame_idx, kfs_method)`; retrieval filters by
+  `(video_id, kfs_method)` so KFS methods never contaminate each other
+
+An automatic method × top_k summary table prints at the end of every run.
 
 ## Run tests
 
@@ -110,24 +119,9 @@ python -m pytest tests/ -q
 
 ## Analyze results
 
-Two utility functions are available in `src/main.py`:
+```python
+from source.results import read_results, summarize_csv
 
-```bash
-# Print individual results sorted by a metric
-python -c "from src.main import read_results; read_results('runs/<session_id>/results.csv')"
-python -c "from src.main import read_results; read_results('runs/<session_id>/results.csv', sort_by='runtime_sec', ascending=True)"
-
-# Summarize by method (averages across videos/questions)
-python -c "from src.main import summarize_results; summarize_results('runs/<session_id>/results.csv')"
-python -c "from src.main import summarize_results; summarize_results('runs/<session_id>/results.csv', group_by='method,top_k')"
+rows = read_results("runs/<session_id>/results.csv")
+summarize_csv("runs/<session_id>/results.csv", group_by="method,top_k")
 ```
-
-Column arrows: `↑` = higher is better, `↓` = lower is better.
-
-**Automatic summary:** Every run of `python -m src.main` automatically prints a
-method × top_k accuracy table at the end, so you can immediately see which
-combination performs best without running a second command.
-
-## No YAML
-
-There are no YAML config files anywhere. All configuration is via CLI flags.

@@ -44,9 +44,16 @@ def _serialize(embedding: np.ndarray) -> bytes:
     return embedding.astype(np.float32).tobytes()
 
 
-def _deserialize(raw: bytes, dim: int = 512) -> np.ndarray:
-    """Deserialize bytes back to a float32 numpy array."""
-    return np.frombuffer(raw, dtype=np.float32).reshape(dim)
+def _deserialize(raw: bytes, dim: Optional[int] = None) -> np.ndarray:
+    """Deserialize bytes back to a float32 numpy array.
+
+    When ``dim`` is omitted, infer it from the byte length so any embedding
+    dimension works (CLIP ViT-B/32 = 512, SigLIP etc.).
+    """
+    vec = np.frombuffer(raw, dtype=np.float32)
+    if dim is None:
+        return vec
+    return vec.reshape(dim)
 
 
 def save_frame(
@@ -147,19 +154,24 @@ def search_top_k(
     kfs_method: str,
     query_vec: np.ndarray,
     k: int,
-    dim: int = 512,
+    dim: Optional[int] = None,
 ) -> List[int]:
     """Return the top-k frame indices (chronologically sorted) most similar to ``query_vec``.
 
     Cosine similarity is computed as a dot product (vectors are L2-normalized).
     Returns frame_idx values, sorted ascending (chronological order) for the VLM.
+    Rows are always filtered by ``(video_id, kfs_method)`` so methods never
+    contaminate each other even when the DB persists across methods.
     """
     rows = load_frames(conn, video_id, kfs_method)
     if not rows:
         return []
 
-    frame_vecs = np.stack([r["features"].reshape(dim) for r in rows])  # (N, dim)
-    sims = frame_vecs @ query_vec.reshape(dim)  # (N,)
+    query = np.asarray(query_vec, dtype=np.float32).reshape(-1)
+    frame_vecs = np.stack(
+        [r["features"].astype(np.float32).reshape(-1) for r in rows]
+    )  # (N, dim)
+    sims = frame_vecs @ query  # (N,)
 
     k = min(k, len(rows))
     top_idx = np.argsort(-sims)[:k]  # indices into rows, by similarity desc
